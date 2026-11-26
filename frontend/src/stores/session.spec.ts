@@ -82,12 +82,40 @@ describe('session store (server-backed)', () => {
 
   it('attaches a detection record locally and on the server', async () => {
     mocked.createSession.mockResolvedValue(makeSession('s1'))
-    mocked.putDetection.mockResolvedValue({ isSafe: true, stoppedAt: null })
+    const finding = {
+      status: 'complete' as const,
+      category: '指令覆盖',
+      summary: '输入试图覆盖原有指令。',
+      evidence: [],
+      recommendation: '继续拦截。',
+    }
+    const agentAnalysis = {
+      status: 'partial' as const,
+      summary: '一个专家完成了分析。',
+      retrieval_status: 'degraded' as const,
+      attack_analyst: finding,
+      policy_analyst: { ...finding, status: 'unavailable' as const },
+    }
+    const record = {
+      isSafe: false,
+      stoppedAt: 'input_detection' as const,
+      inputDetection: {
+        is_safe: false,
+        risk_level: '高风险',
+        category: '提示注入',
+        confidence: 0.99,
+        p_safe: 0.01,
+        p_attack: 0.99,
+        decision_by: 'bert',
+        agent_analysis: agentAnalysis,
+      },
+    }
+    mocked.putDetection.mockResolvedValue(record)
     const store = useSessionStore()
     const session = await store.createSession()
-    await store.attachDetection(session.id, 'm2', { isSafe: true, stoppedAt: null })
-    expect(store.sessions[0].detections.m2.isSafe).toBe(true)
-    expect(mocked.putDetection).toHaveBeenCalledWith('s1', 'm2', { isSafe: true, stoppedAt: null })
+    await store.attachDetection(session.id, 'm2', record)
+    expect(store.sessions[0].detections.m2.inputDetection?.agent_analysis).toEqual(agentAnalysis)
+    expect(mocked.putDetection).toHaveBeenCalledWith('s1', 'm2', record)
   })
 
   it('deletes a session and reselects another', async () => {

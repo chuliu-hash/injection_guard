@@ -9,8 +9,17 @@ import RiskTag from './RiskTag.vue'
 const props = defineProps<{ record: DetectionRecord }>()
 
 const input = computed(() => props.record.inputDetection)
+const agentAnalysis = computed(() => input.value?.agent_analysis)
 const rag = computed(() => props.record.rag)
 const output = computed(() => props.record.outputDetection)
+const agentFindings = computed(() => {
+  const analysis = agentAnalysis.value
+  if (!analysis) return []
+  return [
+    { key: 'attack_analyst', label: '攻击分析 Agent', finding: analysis.attack_analyst },
+    { key: 'policy_analyst', label: '案例审查 Agent', finding: analysis.policy_analyst },
+  ]
+})
 
 /** RAG 标签：区分「未启用」「已启用」「已启用但降级（检索失败）」三种状态。 */
 const ragTag = computed<{ type: 'success' | 'info' | 'warning'; text: string }>(() => {
@@ -72,6 +81,42 @@ const stoppedLabel = computed(() => {
           <span class="detection-panel__num">{{ percent(input.p_attack) }}</span>
         </el-descriptions-item>
       </el-descriptions>
+    </template>
+
+    <template v-if="agentAnalysis">
+      <h4>多智能体安全研判</h4>
+      <el-alert
+        :title="agentAnalysis.summary"
+        :type="agentAnalysis.status === 'complete' ? 'success' : 'warning'"
+        :closable="false"
+        show-icon
+      />
+      <el-card
+        v-for="item in agentFindings"
+        :key="item.key"
+        shadow="never"
+        class="agent-finding"
+      >
+        <template #header>
+          <div class="agent-finding__header">
+            <span>{{ item.label }}</span>
+            <el-tag
+              size="small"
+              :type="item.finding.status === 'complete' ? 'success' : 'warning'"
+            >
+              {{ item.finding.status === 'complete' ? item.finding.category : '暂不可用' }}
+            </el-tag>
+          </div>
+        </template>
+        <p>{{ item.finding.summary }}</p>
+        <div v-for="(evidence, index) in item.finding.evidence" :key="index" class="agent-evidence">
+          <el-tag size="small" effect="plain">
+            {{ evidence.source === 'input' ? '输入证据' : '检索案例' }}
+          </el-tag>
+          <blockquote>{{ evidence.quote }}</blockquote>
+        </div>
+        <p class="agent-finding__recommendation">建议：{{ item.finding.recommendation }}</p>
+      </el-card>
     </template>
 
     <template v-if="rag">
@@ -140,5 +185,33 @@ const stoppedLabel = computed(() => {
   margin-left: 8px;
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+
+.agent-finding {
+  margin-top: 10px;
+}
+
+.agent-finding__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.agent-evidence {
+  margin-top: 8px;
+}
+
+.agent-evidence blockquote {
+  margin: 6px 0 0;
+  padding-left: 10px;
+  border-left: 3px solid var(--el-border-color);
+  color: var(--el-text-color-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.agent-finding__recommendation {
+  margin-bottom: 0;
 }
 </style>

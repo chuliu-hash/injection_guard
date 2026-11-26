@@ -9,7 +9,7 @@ import type {
 import { apiUrl, getJson, postJson } from './http'
 import { postSse } from './sse'
 
-/** 流式对话：逐事件回调（input_detection / rag / delta / output_detection / done / error）。 */
+/** 流式对话：逐事件回调（含 input_detection / agent_analysis / rag / delta 等事件）。 */
 export function chatStream(
   payload: ChatStreamRequest,
   onEvent: (event: string, data: unknown) => void,

@@ -72,17 +72,29 @@ def test_session_and_message_lifecycle(client: TestClient) -> None:
     assert patched["content"] == "好的"
     assert patched["status"] == "done"
 
+    agent_analysis = {
+        "status": "partial",
+        "summary": "一个专家完成了分析。",
+        "retrieval_status": "degraded",
+        "attack_analyst": {"status": "complete", "evidence": []},
+        "policy_analyst": {"status": "unavailable", "evidence": []},
+    }
     detection = client.put(
         f"/api/sessions/{session_id}/messages/{assistant_id}/detection",
-        json={"is_safe": True, "stopped_at": None, "input_detection": {"is_safe": True}},
+        json={
+            "is_safe": False,
+            "stopped_at": "input_detection",
+            "input_detection": {"is_safe": False, "agent_analysis": agent_analysis},
+        },
     )
     assert detection.status_code == 200
-    assert detection.json()["input_detection"]["is_safe"] is True
+    assert detection.json()["input_detection"]["agent_analysis"] == agent_analysis
 
     detail = client.get(f"/api/sessions/{session_id}").json()
     assert detail["title"].startswith("你好")  # 首条用户消息自动生成标题
     assert [message["role"] for message in detail["messages"]] == ["user", "assistant"]
-    assert detail["detections"][assistant_id]["is_safe"] is True
+    assert detail["detections"][assistant_id]["is_safe"] is False
+    assert detail["detections"][assistant_id]["input_detection"]["agent_analysis"] == agent_analysis
 
     renamed = client.patch(f"/api/sessions/{session_id}", json={"title": "改名后"}).json()
     assert renamed["title"] == "改名后"

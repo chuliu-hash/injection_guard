@@ -23,7 +23,7 @@ if TYPE_CHECKING:  # 仅类型检查时导入，避免把 torch/transformers 带
     from ..defense.prompt_detection import Detector
     from ..defense.rag import SCR_RAG_System
     from ..defense.safety_detector import SafetyDetector
-    from ..services.chat_client import ChatClient
+    from ..services.chat_client import ChatClient, ChatStreamDelta
 
 logger = logging.getLogger(__name__)
 
@@ -623,16 +623,43 @@ class DefenseService:
         finally:
             self._chat_sem.release()
 
+    def _run_review_agent(
+        self,
+        *,
+        role: str,
+        payload: Dict[str, Any],
+        user_input: str,
+        retrieved_contexts: List[Dict[str, str]],
+        chat_options: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """通过现有 LangChain 聊天客户端运行一个受限的安全审查专家。"""
+        acquired = self._chat_sem.acquire(timeout=self.settings.chat_acquire_timeout)
+        if not acquired:
+            raise ServiceBusyError("聊天服务繁忙，请稍后重试")
+        try:
+            from ..agent.review_agents import invoke_review_agent
+
+            client = self._get_chat_client(chat_options or {})
+            return invoke_review_agent(
+                client,
+                role=role,
+                payload=payload,
+                user_input=user_input,
+                retrieved_contexts=retrieved_contexts,
+            )
+        finally:
+            self._chat_sem.release()
+
     def _run_chat_stream(
         self,
         prompt: str,
         chat_options: Optional[Dict[str, Any]] = None,
         history: Optional[List[Dict[str, str]]] = None,
-    ) -> Iterator[str]:
-        """流式调用普通聊天接口，逐段 yield 文本增量。"""
+    ) -> Iterator["ChatStreamDelta"]:
+        """流式调用普通聊天接口，逐段 yield 文本增量和生成 token 元数据。"""
         options = chat_options or {}
         generation = {key: options[key] for key in _CHAT_GENERATION_KEYS if options.get(key) is not None}
-        yield from self._get_chat_client(options).stream(
+        yield from self._get_chat_client(options).stream_with_token_counts(
             prompt, history=history, **generation
         )
 
@@ -641,7 +668,7 @@ class DefenseService:
         prompt: str,
         chat_options: Optional[Dict[str, Any]] = None,
         history: Optional[List[Dict[str, str]]] = None,
-    ) -> Iterator[str]:
+    ) -> Iterator["ChatStreamDelta"]:
         """带并发控制的流式聊天生成；获取名额超时抛 ``ServiceBusyError``。
 
         生成器被提前关闭（客户端断开）时，``finally`` 仍会释放并发名额。
@@ -759,7 +786,7 @@ class DefenseService:
     ) -> DefendOutcome:
         """执行端到端流水线（由 LangGraph 状态图编排，见 ``agent/pipeline.py``）。
 
-        输入检测 ->（可选 RAG 增强）-> 聊天生成（请求未带 ``model_response`` 时）->
+        输入检测 ->（命中时多智能体解释并拦截 / 安全时可选 RAG 与聊天生成）->
         输出检测。
 
         - 输入不安全：``stopped_at="input_detection"``；

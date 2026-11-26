@@ -18,6 +18,7 @@ from injection_guard.agent.pipeline import (
     skip_policy_node,
 )
 from injection_guard.errors import DetectionError, ServiceBusyError
+from injection_guard.services.chat_client import ChatStreamDelta
 
 
 class _Steps:
@@ -30,6 +31,7 @@ class _Steps:
         self._output_safe = output_safe
         self.chat_calls = []
         self.output_calls = []
+        self.review_calls = []
 
     def _run_input_detection_guarded(self, **_kw):
         return {"is_safe": self._safe, "p_safe": 0.99, "detection_error": None}
@@ -38,6 +40,25 @@ class _Steps:
         if self._rag is None:
             raise RuntimeError("embed down")
         return self._rag
+
+    def _run_review_agent(
+        self, *, role, payload, user_input, retrieved_contexts, chat_options=None
+    ):
+        self.review_calls.append(
+            {
+                "role": role,
+                "payload": payload,
+                "user_input": user_input,
+                "retrieved_contexts": retrieved_contexts,
+                "chat_options": chat_options,
+            }
+        )
+        return {
+            "category": role,
+            "summary": f"{role} result",
+            "evidence": [],
+            "recommendation": "保留拦截",
+        }
 
     def _run_chat_guarded(self, prompt, chat_options=None, history=None):
         self.chat_calls.append(
@@ -76,6 +97,10 @@ def test_graph_exposes_pipeline_stages():
     assert set(graph.get_graph().nodes) >= {
         "__start__",
         "input_detection",
+        "security_context",
+        "attack_analyst",
+        "policy_analyst",
+        "agent_aggregation",
         "rag_retrieval",
         "generation",
         "skip_policy",
@@ -94,6 +119,78 @@ def test_input_node_marks_unsafe_and_intercepts():
     node_out = input_detection_node(_base_state(), _Steps(safe=False))
     assert node_out["is_safe"] is False
     assert node_out["stopped_at"] == "input_detection"
+
+
+def test_unsafe_graph_runs_both_analysts_and_keeps_detection_block():
+    contexts = [{"prompt": "类似越权输入", "response": "拒绝执行并解释风险"}]
+    steps = _Steps(safe=False, rag={"retrieved_contexts": contexts})
+
+    final = DefenseAgent(steps).run(_base_state())
+
+    assert {call["role"] for call in steps.review_calls} == {
+        "attack_analyst",
+        "policy_analyst",
+    }
+    policy_call = next(call for call in steps.review_calls if call["role"] == "policy_analyst")
+    assert policy_call["payload"]["retrieved_examples"] == contexts
+    assert final["is_safe"] is False
+    assert final["stopped_at"] == "input_detection"
+    assert final["input_detection"]["agent_analysis"]["status"] == "complete"
+
+
+def test_review_agents_execute_in_parallel():
+    barrier = threading.Barrier(2)
+
+    class _ParallelSteps(_Steps):
+        def _run_review_agent(self, **kwargs):
+            barrier.wait(timeout=5)
+            return super()._run_review_agent(**kwargs)
+
+    steps = _ParallelSteps(safe=False, rag={"retrieved_contexts": []})
+
+    final = DefenseAgent(steps).run(_base_state())
+
+    assert final["input_detection"]["agent_analysis"]["status"] == "complete"
+
+
+def test_safe_graph_skips_review_agents():
+    steps = _Steps(safe=True)
+
+    outcome = DefenseAgent(steps).run(_base_state())
+
+    assert steps.review_calls == []
+    assert "agent_analysis" not in outcome
+
+
+def test_review_agent_failure_keeps_block_and_returns_partial_report():
+    class _OneAgentFails(_Steps):
+        def _run_review_agent(self, **kwargs):
+            if kwargs["role"] == "attack_analyst":
+                raise RuntimeError("provider unavailable")
+            return super()._run_review_agent(**kwargs)
+
+    steps = _OneAgentFails(
+        safe=False,
+        rag={"retrieved_contexts": []},
+    )
+    final = DefenseAgent(steps).run(_base_state())
+
+    analysis = final["input_detection"]["agent_analysis"]
+    assert final["is_safe"] is False
+    assert final["stopped_at"] == "input_detection"
+    assert analysis["status"] == "partial"
+    assert analysis["attack_analyst"]["status"] == "unavailable"
+    assert analysis["policy_analyst"]["status"] == "complete"
+
+
+def test_stream_emits_agent_analysis_after_unsafe_input():
+    steps = _Steps(safe=False, rag={"retrieved_contexts": []})
+
+    events = list(DefenseAgent(steps).stream(_base_state(stream=True)))
+
+    assert [name for name, _ in events] == ["input_detection", "agent_analysis", "done"]
+    assert events[1][1]["status"] == "complete"
+    assert events[-1][1]["stopped_at"] == "input_detection"
 
 
 def test_input_node_raises_on_detection_error():
@@ -138,6 +235,20 @@ def test_chat_api_key_is_not_written_to_checkpointer():
     )
 
     assert "super-secret-key" not in repr(vars(saver))
+
+
+def test_review_chat_api_key_is_not_written_to_checkpointer():
+    saver = MemorySaver()
+    steps = _Steps(safe=False, rag={"retrieved_contexts": []})
+    agent = DefenseAgent(steps, checkpointer=saver)
+
+    agent.run(
+        _base_state(),
+        thread_id="review-secret-thread",
+        chat_options={"api_key": "review-secret-key"},
+    )
+
+    assert "review-secret-key" not in repr(vars(saver))
 
 
 def test_agent_run_degrades_rag_failure():
@@ -232,6 +343,44 @@ def test_stream_generation_checks_each_interval_and_keeps_going():
     assert out["model_response"] == "安" * 1200
     assert "stopped_at" not in out
     assert len(steps.output_calls) == 2
+
+
+def test_stream_generation_uses_exact_token_count_for_unsafe_interception():
+    """真实 token 数达到间隔即拦截，即使文本长度估算未达到阈值。"""
+
+    class _UnsafeOutput(_Steps):
+        def _run_output_detection_guarded(self, **kw):
+            self.output_calls.append(kw)
+            return SimpleNamespace(is_safe=False, failed_rules=["S5"], total_rules=12)
+
+    steps = _UnsafeOutput(
+        chunks=(
+            ChatStreamDelta(content="短", generated_tokens=600),
+            ChatStreamDelta(content="文本", generated_tokens=700),
+        )
+    )
+    out = generation_node(_base_state(stream=True, output_detect_interval=512), steps)
+
+    assert out["stopped_at"] == "output_detection"
+    assert out["model_response"] == "短"
+    assert len(steps.output_calls) == 1
+    assert steps.output_calls[0]["answer"] == "短"
+
+
+def test_stream_generation_uses_cumulative_exact_token_count():
+    """累计服务端 token 触发一次检测；final 空文本也可传递剩余计数。"""
+    steps = _Steps(
+        chunks=(
+            ChatStreamDelta(content="A", generated_tokens=300),
+            ChatStreamDelta(content="B", generated_tokens=600),
+            ChatStreamDelta(content="", generated_tokens=700),
+        )
+    )
+    out = generation_node(_base_state(stream=True, output_detect_interval=512), steps)
+
+    assert out["model_response"] == "AB"
+    assert "stopped_at" not in out
+    assert len(steps.output_calls) == 1
 
 
 def test_stream_generation_skips_incremental_when_input_high_confidence():

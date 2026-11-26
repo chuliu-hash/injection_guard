@@ -12,6 +12,7 @@ import { useSessionStore } from '@/stores/session'
 import { useSettingsStore } from '@/stores/settings'
 import { OUTPUT_BLOCKED_TEXT, resolveFinalPatch } from '@/utils/chatMessage'
 import type {
+  AgentAnalysis,
   DetectionRecord,
   DonePayload,
   InputDetection,
@@ -110,6 +111,13 @@ async function send(rawText: string): Promise<void> {
           const payload = data as InputDetection
           record.inputDetection = payload
           record.isSafe = payload.is_safe
+        } else if (event === 'agent_analysis') {
+          if (record.inputDetection) {
+            record.inputDetection = {
+              ...record.inputDetection,
+              agent_analysis: data as AgentAnalysis,
+            }
+          }
         } else if (event === 'rag') {
           record.rag = data as RagResult
         } else if (event === 'delta') {

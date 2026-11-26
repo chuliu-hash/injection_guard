@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Dict, Iterator, List, Optional, Sequence
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence
 
 from langchain_core.messages import BaseMessage, trim_messages
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
@@ -53,6 +53,26 @@ def approximate_tokens(messages: Sequence[BaseMessage]) -> int:
     可解释的近似值：只用于「历史裁剪」与「增量检测间隔」这类阈值判断。
     """
     return sum(max(1, len(str(message.content)) // 4) for message in messages)
+
+
+class ChatStreamDelta(NamedTuple):
+    """聊天流式增量及其服务端返回的累计生成 token 数。"""
+
+    content: str
+    generated_tokens: Optional[int] = None
+
+
+def _chunk_generated_tokens(chunk: Any) -> Optional[int]:
+    """从 LangChain chunk 中提取服务端 usage 的累计生成 token 数。"""
+    message = getattr(chunk, "message", chunk)
+    usage = getattr(message, "usage_metadata", None)
+    if not usage:
+        return None
+    try:
+        value = int(usage.get("output_tokens"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return value if value >= 0 else None
 
 
 class ChatClient:
@@ -174,6 +194,37 @@ class ChatClient:
         ).invoke(messages)
         return message_text(response.content)
 
+    def stream_with_token_counts(
+        self,
+        prompt: str,
+        *,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        frequency_penalty: Optional[float] = None,
+        presence_penalty: Optional[float] = None,
+        seed: Optional[int] = None,
+        history: Optional[Sequence[Dict[str, str]]] = None,
+    ) -> Iterator[ChatStreamDelta]:
+        """流式发送消息，同时透传服务端返回的累计生成 token 数。
+
+        ``generated_tokens=None`` 表示当前服务没有提供 usage 元数据，调用方可回落到
+        文本估算。空文本但有 usage 的 final chunk 也会返回，用于传递最终计数。
+        """
+        messages = self._build_messages(prompt, history)
+        for chunk in self._bind_model(
+            max_tokens,
+            temperature,
+            top_p,
+            frequency_penalty,
+            presence_penalty,
+            seed,
+        ).stream(messages):
+            text = message_text(chunk.content)
+            generated_tokens = _chunk_generated_tokens(chunk)
+            if text or generated_tokens is not None:
+                yield ChatStreamDelta(content=text, generated_tokens=generated_tokens)
+
     def stream(
         self,
         prompt: str,
@@ -186,19 +237,16 @@ class ChatClient:
         seed: Optional[int] = None,
         history: Optional[Sequence[Dict[str, str]]] = None,
     ) -> Iterator[str]:
-        """流式发送单轮用户消息，逐个 yield 增量文本片段（delta）。
-
-        ``max_tokens`` / ``temperature`` / ``history`` 语义同 :meth:`complete`。
-        """
-        messages = self._build_messages(prompt, history)
-        for chunk in self._bind_model(
-            max_tokens,
-            temperature,
-            top_p,
-            frequency_penalty,
-            presence_penalty,
-            seed,
-        ).stream(messages):
-            text = message_text(chunk.content)
-            if text:
-                yield text
+        """流式发送单轮用户消息，逐个 yield 增量文本片段（delta）。"""
+        for delta in self.stream_with_token_counts(
+            prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
+            seed=seed,
+            history=history,
+        ):
+            if delta.content:
+                yield delta.content

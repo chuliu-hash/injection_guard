@@ -20,7 +20,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 import torch
 import uvicorn
@@ -56,7 +56,7 @@ class ChoiceLogprobs(BaseModel):
 
 class ChatCompletionRequest(BaseModel):
     messages: List[ChatMessage]
-    model: str = "llama2-finetuned"
+    model: str = "AI"
     max_tokens: Optional[int] = 1024
     # OpenAI 现行字段名（langchain-openai 等新客户端发的是这个）；与 max_tokens 等价，
     # 两者同时出现时以 max_completion_tokens 为准。
@@ -592,12 +592,47 @@ def _prepare_generation(
 # ── 流式推理 ──
 
 
+class StreamToken(NamedTuple):
+    """内部流式生成结果；文本与真实 token 计数一起传给 SSE 桥接层。"""
+
+    text: str
+    completion_tokens: int
+    prompt_tokens: int
+
+
+def _make_token_counting_streamer(tokenizer: Any) -> Any:
+    """创建跳过 prompt、只统计生成 token 的文本流式器。"""
+    from transformers import TextIteratorStreamer
+
+    class TokenCountingTextIteratorStreamer(TextIteratorStreamer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.generated_tokens = 0
+
+        def put(self, value: Any) -> None:
+            if self.skip_prompt and self.next_tokens_are_prompt:
+                super().put(value)
+                return
+            if len(value.shape) > 1 and value.shape[0] > 1:
+                super().put(value)
+                return
+            if len(value.shape) > 1:
+                value = value[0]
+            self.generated_tokens += int(value.numel())
+            super().put(value)
+
+    return TokenCountingTextIteratorStreamer(
+        tokenizer, skip_prompt=True, skip_special_tokens=True
+    )
+
+
 def _chunk_frame(
     completion_id: str,
     model_name: str,
     created: int,
     delta: dict,
     finish_reason: Optional[str] = None,
+    usage: Optional[Dict[str, int]] = None,
 ) -> str:
     """构造一帧 OpenAI ``chat.completion.chunk`` SSE 数据。"""
     payload = {
@@ -607,24 +642,24 @@ def _chunk_frame(
         "model": model_name,
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
     }
+    if usage is not None:
+        payload["usage"] = usage
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-def _chat_completion_stream(request: ChatCompletionRequest) -> Iterator[str]:
+def _chat_completion_stream(request: ChatCompletionRequest) -> Iterator[StreamToken]:
     """逐 token 生成文本（阻塞生成器，由调用线程迭代）。
 
     ``model.generate`` 提交到 ``_model_executor``（max_workers=1）串行执行，
     以保证与非流式请求共享同一 GPU 串行语义；本函数在另一线程消费 ``streamer``。
     """
-    from transformers import TextIteratorStreamer
-
     model = _model
     tokenizer = _tokenizer
-    _prompt, inputs, _input_length, generation_config = _prepare_generation(
+    _prompt, inputs, input_length, generation_config = _prepare_generation(
         request, output_scores=False
     )
 
-    streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
+    streamer = _make_token_counting_streamer(tokenizer)
     generation_kwargs = {**inputs, "generation_config": generation_config, "streamer": streamer}
 
     def _generate() -> None:
@@ -639,7 +674,11 @@ def _chat_completion_stream(request: ChatCompletionRequest) -> Iterator[str]:
     try:
         for token in streamer:
             if token:
-                yield token
+                yield StreamToken(
+                    text=token,
+                    completion_tokens=streamer.generated_tokens,
+                    prompt_tokens=input_length,
+                )
     finally:
         del inputs
         _maybe_empty_cuda_cache()
@@ -648,6 +687,12 @@ def _chat_completion_stream(request: ChatCompletionRequest) -> Iterator[str]:
     if error is not None:
         logger.error("流式生成异常: %s", error)
         raise error
+
+    yield StreamToken(
+        text="",
+        completion_tokens=streamer.generated_tokens,
+        prompt_tokens=input_length,
+    )
 
 
 async def _stream_chat_completion(request: ChatCompletionRequest):
@@ -658,6 +703,8 @@ async def _stream_chat_completion(request: ChatCompletionRequest):
     queue: "asyncio.Queue" = asyncio.Queue()
     sentinel = object()
     error_box: dict = {}
+    prompt_tokens = 0
+    completion_tokens = 0
 
     def _push(item: object) -> None:
         try:
@@ -689,12 +736,36 @@ async def _stream_chat_completion(request: ChatCompletionRequest):
             break
         if item is sentinel:
             break
-        yield _chunk_frame(completion_id, request.model, created, {"content": item})
+        if isinstance(item, StreamToken):
+            prompt_tokens = item.prompt_tokens
+            completion_tokens = item.completion_tokens
+            usage = {
+                "prompt_tokens": item.prompt_tokens,
+                "completion_tokens": item.completion_tokens,
+                "total_tokens": item.prompt_tokens + item.completion_tokens,
+            }
+            if item.text:
+                yield _chunk_frame(
+                    completion_id, request.model, created, {"content": item.text}, usage=usage
+                )
+        else:
+            yield _chunk_frame(completion_id, request.model, created, {"content": str(item)})
 
     if error_box.get("error") is not None:
         logger.error("流式推理失败: %s", error_box["error"])
 
-    yield _chunk_frame(completion_id, request.model, created, {}, finish_reason="stop")
+    yield _chunk_frame(
+        completion_id,
+        request.model,
+        created,
+        {},
+        finish_reason="stop",
+        usage={
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    )
     yield "data: [DONE]\n\n"
 
 

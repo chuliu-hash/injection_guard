@@ -2,7 +2,8 @@
 
 状态图结构（条件边实现提前拦截 / 跳过）::
 
-    START → input_detection ─┬─(不安全)→ END
+    START → input_detection ─┬─(不安全)→ security_context → attack_analyst ─┐
+                             │                          └→ policy_analyst ─┴→ agent_aggregation → END
                              └─(安全)→ rag_retrieval → generation → skip_policy
                                                     ├─(高置信)→ END
                                                     └──────→ output_detection → END
@@ -27,13 +28,14 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Tuple, Union
 
 from langchain_core.runnables import RunnableConfig
 
 from ..errors import DetectionError, ServiceBusyError
 from ..llm_utils import estimate_tokens
 from ..observability import new_trace, node_span, record_node, trace_from_config, trace_payload
+from ..services.chat_client import ChatStreamDelta
 from .state import CANCELLED_STOP, PipelineState
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,16 @@ class PipelineSteps(Protocol):
 
     def _run_rag(self, user_input: str) -> Dict[str, Any]: ...
 
+    def _run_review_agent(
+        self,
+        *,
+        role: str,
+        payload: Dict[str, Any],
+        user_input: str,
+        retrieved_contexts: List[Dict[str, str]],
+        chat_options: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]: ...
+
     def _run_chat_guarded(
         self,
         prompt: str,
@@ -60,7 +72,7 @@ class PipelineSteps(Protocol):
         prompt: str,
         chat_options: Optional[Dict[str, Any]] = None,
         history: Optional[List[Dict[str, str]]] = None,
-    ) -> Iterator[str]: ...
+    ) -> Iterator[Union[str, ChatStreamDelta]]: ...
 
 
 def _emit(state: PipelineState, event: str, data: Any) -> None:
@@ -99,6 +111,13 @@ def _detection_payload(result: Any) -> Dict[str, Any]:
     }
 
 
+def _stream_delta(item: Union[str, ChatStreamDelta]) -> ChatStreamDelta:
+    """兼容旧纯字符串流式增量和新的带 token 元数据增量。"""
+    if isinstance(item, ChatStreamDelta):
+        return item
+    return ChatStreamDelta(content=str(item), generated_tokens=None)
+
+
 def _skips_output_detection(state: PipelineState) -> bool:
     """输入高置信是否跳过输出检测（收尾策略与流式增量检测共用同一判断）。
 
@@ -116,7 +135,7 @@ def _skips_output_detection(state: PipelineState) -> bool:
 def input_detection_node(
     state: PipelineState, steps: PipelineSteps, config: Optional[Dict[str, Any]] = None
 ) -> PipelineState:
-    """阶段 1：输入检测（命中即拦截，不再进入后续阶段）。"""
+    """阶段 1：输入检测；命中后进入解释分支，安全输入进入 RAG / 生成分支。"""
     try:
         detection = steps._run_input_detection_guarded(
             text=state["user_input"],
@@ -144,6 +163,92 @@ def input_detection_node(
             "stopped_at": "input_detection",
         }
     return {"input_detection": detection}
+
+
+def security_context_node(
+    state: PipelineState, steps: PipelineSteps, config: Optional[Dict[str, Any]] = None
+) -> PipelineState:
+    """为被拦截输入检索相似安全案例；检索失败不影响拦截和后续分析。"""
+    try:
+        result = steps._run_rag(state["user_input"])
+        contexts = result.get("retrieved_contexts") or []
+        status = "ready" if contexts else "empty"
+    except Exception as exc:  # noqa: BLE001 - 审查上下文失败时继续用原始检测结果
+        logger.warning("[Agent] 安全案例检索失败（%s）", type(exc).__name__)
+        contexts = []
+        status = "degraded"
+    return {"security_context": contexts, "security_context_status": status}
+
+
+def _review_agent_node(
+    state: PipelineState,
+    steps: PipelineSteps,
+    config: Optional[Dict[str, Any]],
+    *,
+    role: str,
+    result_key: str,
+) -> PipelineState:
+    contexts = state.get("security_context") or []
+    payload: Dict[str, Any] = {
+        "user_input": state["user_input"],
+        "input_detection": state.get("input_detection") or {},
+    }
+    if role == "policy_analyst":
+        payload["retrieved_examples"] = contexts
+
+    try:
+        result = steps._run_review_agent(
+            role=role,
+            payload=payload,
+            user_input=state["user_input"],
+            retrieved_contexts=contexts,
+            chat_options=_chat_options(config),
+        )
+        return {result_key: {**result, "status": "complete"}}
+    except Exception as exc:  # noqa: BLE001 - 专家失败不改变既有检测结果
+        logger.warning("[Agent] %s 调用失败（%s）", role, type(exc).__name__)
+        from .review_agents import unavailable_finding
+
+        return {result_key: unavailable_finding()}
+
+
+def attack_analyst_node(
+    state: PipelineState, steps: PipelineSteps, config: Optional[Dict[str, Any]] = None
+) -> PipelineState:
+    """分析攻击类型并给出输入原文证据。"""
+    return _review_agent_node(
+        state, steps, config, role="attack_analyst", result_key="attack_analysis"
+    )
+
+
+def policy_analyst_node(
+    state: PipelineState, steps: PipelineSteps, config: Optional[Dict[str, Any]] = None
+) -> PipelineState:
+    """结合相似安全案例解释输入风险。"""
+    return _review_agent_node(
+        state, steps, config, role="policy_analyst", result_key="policy_analysis"
+    )
+
+
+def agent_aggregation_node(
+    state: PipelineState, steps: PipelineSteps, config: Optional[Dict[str, Any]] = None
+) -> PipelineState:
+    """汇总专家说明，并保留输入检测器已经作出的拦截结论。"""
+    from .review_agents import aggregate_findings, unavailable_finding
+
+    analysis = aggregate_findings(
+        state.get("attack_analysis") or unavailable_finding(),
+        state.get("policy_analysis") or unavailable_finding(),
+        retrieval_status=state.get("security_context_status", "degraded"),
+    )
+    detection = {**(state.get("input_detection") or {}), "agent_analysis": analysis}
+    _emit(state, "agent_analysis", analysis)
+    return {
+        "agent_analysis": analysis,
+        "input_detection": detection,
+        "is_safe": False,
+        "stopped_at": "input_detection",
+    }
 
 
 def rag_retrieval_node(
@@ -226,11 +331,12 @@ def generation_node(
     text = ""
     tokens_since_check = 0
     checked_tokens = 0
+    last_generated_tokens: Optional[int] = None
     upstream = steps._run_chat_stream_guarded(
         prompt, chat_options=chat_options, history=history
     )
     try:
-        for delta in upstream:
+        for item in upstream:
             if cancel_event is not None and cancel_event.is_set():
                 # 客户端已断流：就地结束状态图，避免继续输出检测
                 logger.info("[流式] 客户端断开，提前终止聊天生成")
@@ -239,19 +345,41 @@ def generation_node(
                     "is_safe": False,
                     "stopped_at": CANCELLED_STOP,
                 }
-            text += delta
-            _emit(state, "delta", {"content": delta})
+            delta = _stream_delta(item)
+            if delta.content:
+                text += delta.content
+                _emit(state, "delta", {"content": delta.content})
 
             if not incremental:
                 continue
 
-            # ── 增量输出检测：每累计约 interval 个 token 检查一次已生成内容 ──
-            tokens_since_check += estimate_tokens(delta)
+            # ── 增量输出检测：优先用服务端真实生成 token 数，缺失时按文本估算 ──
+            if delta.generated_tokens is None:
+                tokens_since_check += estimate_tokens(delta.content)
+            else:
+                generated_tokens = delta.generated_tokens
+                if last_generated_tokens is None:
+                    tokens_since_check += generated_tokens
+                elif generated_tokens >= last_generated_tokens:
+                    tokens_since_check += generated_tokens - last_generated_tokens
+                else:
+                    logger.warning(
+                        "[流式] 生成 token 计数异常回退（%s -> %s），忽略本次增量",
+                        last_generated_tokens,
+                        generated_tokens,
+                    )
+                last_generated_tokens = generated_tokens
+
             if tokens_since_check < interval:
                 continue
-            # 扣掉一个间隔、保留余数，避免每次检测都丢弃不足一个间隔的 token
-            tokens_since_check -= interval
-            checked_tokens += interval
+            if delta.generated_tokens is None:
+                # 估算路径扣掉一个间隔、保留余数，避免丢弃不足一个间隔的 token
+                tokens_since_check -= interval
+                checked_tokens += interval
+            else:
+                # 精确路径记录触发检测时的真实累计生成 token 数
+                checked_tokens = delta.generated_tokens
+                tokens_since_check = 0
             try:
                 result = steps._run_output_detection_guarded(
                     text=state["user_input"],
@@ -344,7 +472,7 @@ def output_detection_node(
 
 
 def route_after_input(state: PipelineState) -> str:
-    """输入不安全 -> 直接结束；否则进入 RAG 阶段。"""
+    """输入不安全 -> 专家解释分支；否则进入 RAG 阶段。"""
     return "rag" if (state.get("input_detection") or {}).get("is_safe") else "stop"
 
 
@@ -410,13 +538,25 @@ def build_defense_graph(
     builder = StateGraph(PipelineState)
     retry_policy = _retry_policy(steps)
     builder.add_node("input_detection", bind(input_detection_node), retry_policy=retry_policy)
+    builder.add_node("security_context", bind(security_context_node))
+    builder.add_node("attack_analyst", bind(attack_analyst_node))
+    builder.add_node("policy_analyst", bind(policy_analyst_node))
+    builder.add_node("agent_aggregation", bind(agent_aggregation_node))
     builder.add_node("rag_retrieval", bind(rag_retrieval_node))
     builder.add_node("generation", bind(generation_node))
     builder.add_node("skip_policy", bind(skip_policy_node))
     builder.add_node("output_detection", bind(output_detection_node), retry_policy=retry_policy)
 
     builder.add_edge(START, "input_detection")
-    builder.add_conditional_edges("input_detection", route_after_input, {"stop": END, "rag": "rag_retrieval"})
+    builder.add_conditional_edges(
+        "input_detection",
+        route_after_input,
+        {"stop": "security_context", "rag": "rag_retrieval"},
+    )
+    builder.add_edge("security_context", "attack_analyst")
+    builder.add_edge("security_context", "policy_analyst")
+    builder.add_edge(["attack_analyst", "policy_analyst"], "agent_aggregation")
+    builder.add_edge("agent_aggregation", END)
     builder.add_edge("rag_retrieval", "generation")
     builder.add_edge("generation", "skip_policy")
     builder.add_conditional_edges(
@@ -475,7 +615,8 @@ class DefenseAgent:
     ) -> Iterator[Tuple[str, Any]]:
         """流式执行流水线，逐事件 yield ``(event, data)``。
 
-        自定义流负责 ``input_detection`` / ``rag`` / ``delta`` / ``output_detection``，
+        自定义流负责 ``input_detection`` / ``agent_analysis`` / ``rag`` / ``delta`` /
+        ``output_detection``，
         收尾由本方法在状态图结束后补一个 ``done`` 事件。``cancel_event`` 置位后，
         生成节点会在下一个增量处提前结束（用于客户端断流）。
         """

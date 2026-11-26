@@ -72,6 +72,24 @@ def test_stream_returns_event_sequence():
     assert parsed[-1][1]["model_response"] == "你好"
 
 
+def test_stream_forwards_agent_analysis_event():
+    analysis = {"status": "partial", "summary": "部分完成"}
+    service = _StubService(
+        [
+            ("input_detection", {"is_safe": False}),
+            ("agent_analysis", analysis),
+            ("done", {"is_safe": False, "stopped_at": "input_detection"}),
+        ]
+    )
+
+    response = _client(service).post("/api/chat_stream", json={"user_input": "攻击输入"})
+
+    assert response.status_code == 200
+    parsed = _parse_sse(response.text)
+    assert [name for name, _ in parsed] == ["input_detection", "agent_analysis", "done"]
+    assert parsed[1][1] == analysis
+
+
 def test_stream_events_have_monotonic_ids():
     events = [
         ("input_detection", {"is_safe": True}),

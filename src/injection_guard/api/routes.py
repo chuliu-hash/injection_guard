@@ -162,7 +162,7 @@ def test_services(
 @router.post(
     "/api/prompt_defend",
     response_model=DefendResponse,
-    summary="防御流水线：输入检测 ->（可选 RAG）-> 聊天生成 -> 输出检测",
+    summary="防御流水线：输入检测 ->（风险解释）->（可选 RAG）-> 聊天生成 -> 输出检测",
     dependencies=[Depends(require_user)],
 )
 def prompt_defend(
@@ -171,8 +171,8 @@ def prompt_defend(
 ):
     """端到端防御流水线。
 
-    1. 输入不安全 -> 拦截，``stopped_at="input_detection"``（输入检测强度由请求体
-       ``sensitivity`` 决定，缺省取启动默认值 ``DEFAULT_SENSITIVITY``）；
+    1. 输入不安全 -> 并行进行攻击分析与安全案例审查后拦截，
+       ``stopped_at="input_detection"``（输入检测强度由请求体 ``sensitivity`` 决定）；
     2. 可选 RAG 增强（``use_rag`` / ``ENABLE_RAG``）-> ``final_prompt``；
     3. 请求未带 ``model_response`` 时，调聊天接口生成回复；
     4. 输入安全且高置信 -> 跳过输出检测，``stopped_at="output_skipped"``；
@@ -354,7 +354,7 @@ def _load_chat_history(
 
 @router.post(
     "/api/chat_stream",
-    summary="流式防御流水线（SSE）：输入检测 ->（可选 RAG）-> 流式聊天 -> 输出检测",
+    summary="流式防御流水线（SSE）：输入检测 ->（风险解释）->（可选 RAG）-> 流式聊天 -> 输出检测",
     dependencies=[Depends(require_user)],
 )
 async def chat_stream(
@@ -364,8 +364,9 @@ async def chat_stream(
 ):
     """以 Server-Sent Events 逐步推送流水线事件。
 
-    事件类型：``input_detection`` / ``rag`` / ``delta`` / ``output_detection`` /
-    ``done`` / ``error``。请求体校验不通过时返回普通 ``400 {"error": ...}``
+    事件类型：``input_detection`` / ``agent_analysis`` / ``rag`` / ``delta`` /
+    ``output_detection`` / ``done`` / ``error``。请求体校验不通过时返回普通
+    ``400 {"error": ...}``
     （非流式）。
     """
     data = payload.model_dump(exclude_unset=True) if payload is not None else None

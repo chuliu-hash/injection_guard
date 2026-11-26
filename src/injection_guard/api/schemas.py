@@ -112,6 +112,8 @@ class InputDetectionResult(BaseModel):
     decision_by: str
     # 本次实际生效的敏感度档位（请求未指定时即默认值）
     sensitivity: Optional[str] = None
+    # 输入命中后由多智能体补充的解释性结果；不参与安全判定。
+    agent_analysis: Optional[Dict[str, Any]] = None
 
 
 class OutputDetectionResult(BaseModel):
@@ -145,7 +147,8 @@ class RagResult(BaseModel):
 class DefendResponse(BaseModel):
     """防御流水线的完整响应。
 
-    ``stopped_at`` 仅在提前终止时非空（``input_detection`` / ``output_detection`` /
+    ``stopped_at`` 仅在提前终止时非空（输入风险解释后拦截 ``input_detection`` /
+    ``output_detection`` /
     ``output_skipped``）；走完全流程且输出检测通过时为 ``null``。``model_response``
     为本次实际使用的模型回复（请求提供或由聊天接口生成），**不因输出不安全而被替换**。
     """

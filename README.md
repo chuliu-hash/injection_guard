@@ -7,6 +7,8 @@
 
 - **双向检测**：检查用户输入的攻击意图，也检查模型输出是否违反安全规则；流式回复每约 512 token
   增量检测一次，命中即中断生成。
+- **多智能体安全研判**：输入命中后由攻击分析与安全案例审查两个专家并行补充证据；专家结果用于解释，
+  不会覆盖现有拦截判定，分析失败也不影响安全处理。
 - **开箱即用**：一条命令启动全部服务，自带 OpenAI 兼容的 LLM / Embedding 推理服务（含 Logprobs、
   `response_format`），也可只填云端模型地址。
 - **多轮记忆**：同一会话自动带上之前的问答，轮数与 token 预算可配。
@@ -34,8 +36,8 @@
 
 ## 快速开始
 
-环境要求：Python 3.10+（建议 conda）；PostgreSQL 13+；Milvus 2.4+（默认
-`http://localhost:19530`）；只在开发前端时需要 Node.js 20+；本地跑模型需要 NVIDIA GPU。
+环境要求：Python 3.10+（建议 conda）；Docker Compose（用于启动 PostgreSQL 与 Milvus）；
+只在开发前端时需要 Node.js 20+；本地跑模型需要 NVIDIA GPU。
 默认连接独立业务库 `postgresql://chuliu:123456@127.0.0.1:5432/injection_guard`。
 应用启动时会先检查该数据库，不存在则自动创建，再建立业务连接并建表。
 
@@ -47,12 +49,19 @@ pip install -e ".[dev]"
 cp .env.example .env
 cp configs/deploy.env.example configs/deploy.env
 
-# 3) 启动全部服务
+# 3) 启动 PostgreSQL 与 Milvus（含 etcd、MinIO）
+docker compose up -d
+
+# 4) 启动应用与本地模型服务
 injection-guard-deploy            # 等价于 scripts/serve_all.sh
 injection-guard-deploy --dry-run  # 只打印将要执行的命令，不真正启动
 ```
 
-按需修改端口与模型路径；**生产环境务必在 `.env` 中设置 `JWT_SECRET_KEY`**（`openssl rand -hex 32`）。
+Compose 默认使用开发凭据；部署前可在 `.env` 或 shell 环境中设置 `POSTGRES_USER`、
+`POSTGRES_PASSWORD`、`POSTGRES_DB` 与 `MINIO_ROOT_USER`、`MINIO_ROOT_PASSWORD`。
+如修改 PostgreSQL 用户、密码或数据库名，请同步更新 `.env` 中的 `DATABASE_URL`。
+按需修改端口与模型路径；**生产环境务必设置强数据库/对象存储口令与 `JWT_SECRET_KEY`**
+（`openssl rand -hex 32`），并避免将数据库或 Milvus 端口暴露到不可信网络。
 
 启动后打开 `http://localhost:8099`，注册账号即可使用；交互式接口文档见 `http://localhost:8099/docs`。
 
@@ -64,6 +73,7 @@ injection-guard-deploy --dry-run  # 只打印将要执行的命令，不真正�
 | 输入检测 LLM | 8094 |
 | 输出检测 LLM | 8095 |
 | Embedding 服务（RAG） | 8096 |
+| PostgreSQL | 5432 |
 | Milvus 向量数据库 | 19530 |
 | 聊天 LLM | 8097 |
 

@@ -3,6 +3,27 @@
 /** 输入检测敏感度档位（对应后端 `config.SENSITIVITY_LEVELS`）。 */
 export type SensitivityLevel = 'low' | 'medium' | 'high'
 
+export interface AgentEvidence {
+  source: 'input' | 'retrieved_example'
+  quote: string
+}
+
+export interface AgentFinding {
+  status: 'complete' | 'unavailable'
+  category: string
+  summary: string
+  evidence: AgentEvidence[]
+  recommendation: string
+}
+
+export interface AgentAnalysis {
+  status: 'complete' | 'partial' | 'unavailable'
+  summary: string
+  retrieval_status: 'ready' | 'empty' | 'degraded'
+  attack_analyst: AgentFinding
+  policy_analyst: AgentFinding
+}
+
 export interface InputDetection {
   is_safe: boolean
   risk_level: string
@@ -13,6 +34,8 @@ export interface InputDetection {
   decision_by: string
   /** 本次实际生效的敏感度档位（请求未指定时即后端默认值）。 */
   sensitivity?: SensitivityLevel
+  /** 被拦截输入的多智能体解释结果。 */
+  agent_analysis?: AgentAnalysis
 }
 
 export interface OutputDetection {
@@ -56,6 +79,7 @@ export interface DonePayload {
 
 export type SseEventName =
   | 'input_detection'
+  | 'agent_analysis'
   | 'rag'
   | 'delta'
   | 'output_detection'
