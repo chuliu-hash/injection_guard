@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
 from fastapi.testclient import TestClient
@@ -67,7 +68,7 @@ def _client(service: _FakeService) -> TestClient:
     app = create_app()
     app.dependency_overrides[get_defense_service] = lambda: service
     # 鉴权已由 auth 测试覆盖，这里只测流水线：桩掉当前用户
-    app.dependency_overrides[get_current_user] = lambda: object()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id="stub-user")
     return TestClient(app)
 
 

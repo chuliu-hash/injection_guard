@@ -53,3 +53,46 @@ def prompt_text(messages: Sequence[BaseMessage]) -> str:
         content = message.content
         parts.append(content if isinstance(content, str) else str(content))
     return "\n".join(parts)
+
+
+class NativeToolChatModel(BaseChatModel):
+    """原生工具协议测试桩；生产框架真实绑定工具、执行 ToolNode 并解析 ToolStrategy。"""
+
+    responses: List[Any] = Field(default_factory=list)
+    calls: List[Dict[str, Any]] = Field(default_factory=list)
+    bindings: List[Dict[str, Any]] = Field(default_factory=list)
+    before_response: Any = None
+
+    @property
+    def _llm_type(self) -> str:
+        return "native-tool-recording-stub"
+
+    @property
+    def messages(self):
+        return [call["messages"] for call in self.calls]
+
+    def bind_tools(self, tools, *, tool_choice=None, **kwargs):
+        from langchain_core.utils.function_calling import convert_to_openai_tool
+
+        schemas = [convert_to_openai_tool(tool) for tool in tools]
+        self.bindings.append({"tools": schemas, "tool_choice": tool_choice, **kwargs})
+        return self.bind(tools=schemas, tool_choice=tool_choice, **kwargs)
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.calls.append({"messages": list(messages), "kwargs": dict(kwargs)})
+        if self.before_response is not None:
+            self.before_response(len(self.calls))
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        message = response if isinstance(response, AIMessage) else AIMessage(content=response)
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+
+def tool_action(name: str, **args) -> AIMessage:
+    """构造模型真实返回的 AIMessage.tool_calls，不通过文本 JSON 模拟。"""
+    import uuid
+
+    return AIMessage(
+        content="", tool_calls=[{"name": name, "args": args, "id": str(uuid.uuid4()), "type": "tool_call"}]
+    )

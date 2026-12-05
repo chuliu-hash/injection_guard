@@ -27,157 +27,29 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
 
 from ..config import InferenceSettings, get_inference_settings
 from .gpu import assign_process_gpu, parse_gpu_ids, resolve_namespace
+from .llm_protocol import (
+    ChatCompletionChoice,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ChatMessage,
+    ChoiceLogprobs,
+    LogprobContent,
+    UsageInfo,
+    _is_valid_json,
+    _json_instruction,
+    _messages_with_json_instruction,
+    extract_json_text,
+)
+
+# 保留历史私有辅助名称，旧测试和调用方仍可从 llm_server 访问。
+_json_text = extract_json_text
 
 logger = logging.getLogger(__name__)
 
 os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
-
-
-# --- Data Models ---
-
-
-class ChatMessage(BaseModel):
-    role: str
-    content: str
-
-
-class LogprobContent(BaseModel):
-    token: str
-    logprob: float
-
-
-class ChoiceLogprobs(BaseModel):
-    content: List[LogprobContent]
-
-
-class ChatCompletionRequest(BaseModel):
-    messages: List[ChatMessage]
-    model: str = "AI"
-    max_tokens: Optional[int] = 1024
-    # OpenAI 现行字段名（langchain-openai 等新客户端发的是这个）；与 max_tokens 等价，
-    # 两者同时出现时以 max_completion_tokens 为准。
-    max_completion_tokens: Optional[int] = None
-    temperature: Optional[float] = 0.7
-    top_p: Optional[float] = 0.9
-    # OpenAI 兼容的采样参数。本地实现把正向 penalty 近似映射为 repetition_penalty；
-    # seed 用于固定采样随机源，便于复现。远程服务按各厂商语义执行。
-    frequency_penalty: Optional[float] = 0.0
-    presence_penalty: Optional[float] = 0.0
-    seed: Optional[int] = None
-    n: Optional[int] = 1
-    stream: Optional[bool] = False
-    logprobs: Optional[bool] = False
-    top_logprobs: Optional[int] = None
-    # OpenAI 兼容的「结构化输出」参数（langchain 的 with_structured_output 会发它）：
-    #   {"type": "json_object"} 或
-    #   {"type": "json_schema", "json_schema": {"name": ..., "schema": {...}, "strict": true}}
-    # 本地推理没有 logits 级约束解码（不想为一个功能引入 xgrammar / lm-format-enforcer
-    # 这类新依赖），这里等价实现为「注入 JSON 指令 -> 生成 -> 校验 -> 不合法就重试一次」，
-    # 见 _json_instruction / _json_text。**不保证** 100% 合法，客户端仍需解析兜底。
-    response_format: Optional[Dict[str, Any]] = None
-
-    def effective_max_tokens(self) -> Optional[int]:
-        """请求体的生成长度上限（兼容 max_tokens / max_completion_tokens 两种字段名）。"""
-        if self.max_completion_tokens is not None:
-            return self.max_completion_tokens
-        return self.max_tokens
-
-
-def _json_instruction(response_format: Optional[Dict[str, Any]], *, strict: bool = False) -> Optional[str]:
-    """把 ``response_format`` 翻译成给本地模型的「只输出 JSON」指令；不需要则返回 None。
-
-    ``strict=True`` 用于生成结果不是合法 JSON 后的重试，措辞更强硬。
-    """
-    if not response_format:
-        return None
-    fmt = str(response_format.get("type") or "").lower()
-    if fmt not in {"json_object", "json_schema"}:
-        return None
-
-    parts = ["你必须只输出一个合法的 JSON 值，不要输出任何解释、Markdown 代码块标记或多余文字。"]
-    if fmt == "json_schema":
-        spec = response_format.get("json_schema") or {}
-        schema = spec.get("schema") if isinstance(spec, dict) else None
-        if schema is None and isinstance(spec, dict):
-            schema = spec  # 少数客户端直接把 schema 放在 json_schema 下
-        if schema:
-            parts.append("输出的 JSON 必须严格符合以下 JSON Schema：")
-            parts.append(json.dumps(schema, ensure_ascii=False))
-    if strict:
-        parts.append("上一次输出不是合法 JSON。这次必须从第一个字符就是 { 或 [，并输出完整闭合的 JSON。")
-    return "\n".join(parts)
-
-
-def _json_text(text: str) -> Optional[str]:
-    """从模型回复里取出 JSON 文本；取不到返回 None。
-
-    容忍常见的 ```json 代码块包裹与前后寒暄（取第一个 ``{``/``[`` 到最后一个 ``}``/``]``）。
-    """
-    stripped = text.strip()
-    if stripped.startswith("```"):
-        lines = [line for line in stripped.splitlines() if not line.strip().startswith("```")]
-        stripped = "\n".join(lines).strip()
-    if not stripped:
-        return None
-
-    starts = [index for index in (stripped.find("{"), stripped.find("[")) if index >= 0]
-    if not starts:
-        return None
-    start = min(starts)
-    end = max(stripped.rfind("}"), stripped.rfind("]"))
-    if end <= start:
-        return None
-    return stripped[start : end + 1]
-
-
-def _is_valid_json(text: str) -> bool:
-    """判断模型输出能否解析成 JSON（用于决定要不要重试一次）。"""
-    candidate = _json_text(text)
-    if candidate is None:
-        return False
-    try:
-        json.loads(candidate)
-    except (TypeError, ValueError):
-        return False
-    return True
-
-
-def _messages_with_json_instruction(request: ChatCompletionRequest) -> List[ChatMessage]:
-    """在对话末尾追加「只输出 JSON」指令（``response_format`` 缺省时原样返回）。
-
-    指令作为独立的 user 消息追加在末尾，而不是拼进 chat template 的前缀，
-    以免破坏 Qwen 等模板对 ``<|im_start|>`` 角色的依赖。
-    """
-    instruction = _json_instruction(request.response_format)
-    if instruction is None:
-        return list(request.messages)
-    return [*request.messages, ChatMessage(role="user", content=instruction)]
-
-
-class ChatCompletionChoice(BaseModel):
-    index: int
-    message: ChatMessage
-    logprobs: Optional[ChoiceLogprobs] = None
-    finish_reason: str = "stop"
-
-
-class UsageInfo(BaseModel):
-    prompt_tokens: int
-    completion_tokens: int
-    total_tokens: int
-
-
-class ChatCompletionResponse(BaseModel):
-    id: str
-    object: str = "chat.completion"
-    created: int
-    model: str
-    choices: List[ChatCompletionChoice]
-    usage: UsageInfo
 
 
 # ── Module-level globals ──────────────────────────────────────
@@ -433,9 +305,7 @@ async def health() -> dict:
         "request_timeout": _request_timeout,
         "infer_queue_size": queue_size,
         "worker_pid": os.getpid(),
-        "cuda_device": torch.cuda.current_device()
-        if torch.cuda.is_available() and _model is not None
-        else None,
+        "cuda_device": torch.cuda.current_device() if torch.cuda.is_available() and _model is not None else None,
         "cuda_memory": cuda_memory,
     }
 
@@ -458,6 +328,14 @@ async def create_chat_completion(request: ChatCompletionRequest):
     ``stream=true`` 时返回 OpenAI 兼容的 SSE（``chat.completion.chunk``）；
     否则返回单次 JSON（``chat.completion``）。
     """
+    if request.tools:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "tool_calling_not_supported",
+                "message": "该本地推理服务不支持原生工具调用；后台研判请配置支持 tools 的模型服务。",
+            },
+        )
     # 确保当前 worker 已加载模型
     try:
         _ensure_model_loaded()
@@ -467,9 +345,7 @@ async def create_chat_completion(request: ChatCompletionRequest):
     try:
         max_queue_size = _inference_settings().api_server_max_queue_size
         if max_queue_size > 0 and _model_executor is not None:
-            queue_size = (
-                _model_executor._work_queue.qsize() if hasattr(_model_executor, "_work_queue") else 0
-            )
+            queue_size = _model_executor._work_queue.qsize() if hasattr(_model_executor, "_work_queue") else 0
             if queue_size >= max_queue_size:
                 raise HTTPException(
                     status_code=503,
@@ -493,9 +369,7 @@ async def create_chat_completion(request: ChatCompletionRequest):
 
     except asyncio.TimeoutError:
         _maybe_empty_cuda_cache(force=True)
-        raise HTTPException(
-            status_code=504, detail=f"推理队列超时（{_request_timeout}s），请稍后重试"
-        ) from None
+        raise HTTPException(status_code=504, detail=f"推理队列超时（{_request_timeout}s），请稍后重试") from None
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -554,9 +428,7 @@ def _prepare_generation(
     # 请求 max_tokens 优先；服务端上限（若设置）只作硬顶，None 表示不设上限
     requested_max_tokens = request.effective_max_tokens() or max_new_tokens_limit or 1024
     max_new_tokens = (
-        min(requested_max_tokens, max_new_tokens_limit)
-        if max_new_tokens_limit is not None
-        else requested_max_tokens
+        min(requested_max_tokens, max_new_tokens_limit) if max_new_tokens_limit is not None else requested_max_tokens
     )
     temperature = request.temperature if request.temperature is not None else 0.7
     top_p = request.top_p if request.top_p is not None else 0.9
@@ -621,9 +493,7 @@ def _make_token_counting_streamer(tokenizer: Any) -> Any:
             self.generated_tokens += int(value.numel())
             super().put(value)
 
-    return TokenCountingTextIteratorStreamer(
-        tokenizer, skip_prompt=True, skip_special_tokens=True
-    )
+    return TokenCountingTextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
 
 
 def _chunk_frame(
@@ -655,9 +525,7 @@ def _chat_completion_stream(request: ChatCompletionRequest) -> Iterator[StreamTo
     """
     model = _model
     tokenizer = _tokenizer
-    _prompt, inputs, input_length, generation_config = _prepare_generation(
-        request, output_scores=False
-    )
+    _prompt, inputs, input_length, generation_config = _prepare_generation(request, output_scores=False)
 
     streamer = _make_token_counting_streamer(tokenizer)
     generation_kwargs = {**inputs, "generation_config": generation_config, "streamer": streamer}
@@ -745,9 +613,7 @@ async def _stream_chat_completion(request: ChatCompletionRequest):
                 "total_tokens": item.prompt_tokens + item.completion_tokens,
             }
             if item.text:
-                yield _chunk_frame(
-                    completion_id, request.model, created, {"content": item.text}, usage=usage
-                )
+                yield _chunk_frame(completion_id, request.model, created, {"content": item.text}, usage=usage)
         else:
             yield _chunk_frame(completion_id, request.model, created, {"content": str(item)})
 
@@ -782,9 +648,7 @@ def _run_generation(
     """
     model = _model
     tokenizer = _tokenizer
-    _prompt, inputs, input_length, generation_config = _prepare_generation(
-        request, messages=messages
-    )
+    _prompt, inputs, input_length, generation_config = _prepare_generation(request, messages=messages)
     try:
         with torch.inference_mode():
             outputs = model.generate(**{**inputs, "generation_config": generation_config})
@@ -812,9 +676,7 @@ def _chat_completion_sync(request: ChatCompletionRequest) -> ChatCompletionRespo
         _maybe_empty_cuda_cache()
         strict_instruction = _json_instruction(request.response_format, strict=True)
         retry_messages = [*request.messages, ChatMessage(role="user", content=strict_instruction)]
-        outputs, response_text, generated_ids, input_length, inputs = _run_generation(
-            request, messages=retry_messages
-        )
+        outputs, response_text, generated_ids, input_length, inputs = _run_generation(request, messages=retry_messages)
 
     # 6. Logprobs
     logprobs_data = None
@@ -827,9 +689,7 @@ def _chat_completion_sync(request: ChatCompletionRequest) -> ChatCompletionRespo
             for i, score in enumerate(transition_scores[0]):
                 token_id = generated_ids[i]
                 token_text = tokenizer.decode([token_id])
-                content_list.append(
-                    LogprobContent(token=token_text, logprob=float(score.cpu().item()))
-                )
+                content_list.append(LogprobContent(token=token_text, logprob=float(score.cpu().item())))
             logprobs_data = ChoiceLogprobs(content=content_list)
         except Exception:  # noqa: BLE001
             pass
@@ -907,8 +767,6 @@ def start_api_server(
     logger.info("高并发推理服务启动: http://%s:%s (workers=%s, timeout=%ss)", host, port, workers, request_timeout)
 
     if workers > 1:
-        uvicorn.run(
-            "injection_guard.services.llm_server:app", host=host, port=port, workers=workers
-        )
+        uvicorn.run("injection_guard.services.llm_server:app", host=host, port=port, workers=workers)
     else:
         uvicorn.run(app, host=host, port=port)

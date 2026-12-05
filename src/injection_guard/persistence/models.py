@@ -96,3 +96,21 @@ class DetectionRow(Base):
     output_detection: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
 
     message: Mapped["ChatMessageRow"] = relationship(back_populates="detection")
+
+
+class ReviewTaskRow(Base):
+    """后台专家任务的权威状态与结果；密钥和请求级模型配置不落库。"""
+
+    __tablename__ = "security_review_tasks"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    session_id: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=True
+    )
+    message_id: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("chat_messages.id", ondelete="CASCADE"), nullable=True
+    )
+    analysis: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False)

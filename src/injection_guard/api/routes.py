@@ -6,17 +6,20 @@ import asyncio
 import json
 import logging
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy.orm import Session
 
 from ..agent.state import final_assistant_content
 from ..config import get_settings
-from ..persistence.database import get_database
+from ..persistence.database import get_database, get_db_session
 from ..persistence.repository import SessionRepository
 from ..services import llm_metrics
+from ..services.review_tasks import IN_PROGRESS, get_review_task_service, review_status
 from .dependencies import (
     DefenseService,
     DetectionError,
@@ -162,16 +165,17 @@ def test_services(
 @router.post(
     "/api/prompt_defend",
     response_model=DefendResponse,
-    summary="防御流水线：输入检测 ->（风险解释）->（可选 RAG）-> 聊天生成 -> 输出检测",
+    summary="防御流水线：输入检测 ->（可选 RAG）-> 聊天生成 -> 输出检测；专家后台研判",
     dependencies=[Depends(require_user)],
 )
 def prompt_defend(
     payload: Optional[DefendRequest] = None,
     service: DefenseService = Depends(get_defense_service),
+    user_id: str = Depends(get_current_user_id),
 ):
     """端到端防御流水线。
 
-    1. 输入不安全 -> 并行进行攻击分析与安全案例审查后拦截，
+    1. 输入不安全 -> 立即拦截并提交独立后台专家任务，不等待研判，
        ``stopped_at="input_detection"``（输入检测强度由请求体 ``sensitivity`` 决定）；
     2. 可选 RAG 增强（``use_rag`` / ``ENABLE_RAG``）-> ``final_prompt``；
     3. 请求未带 ``model_response`` 时，调聊天接口生成回复；
@@ -207,16 +211,67 @@ def prompt_defend(
     except DetectionError as exc:
         return JSONResponse(status_code=500, content={"error": str(exc)})
 
+    input_detection = outcome.input_detection
+    if (
+        outcome.stopped_at == "input_detection"
+        and input_detection is not None
+        and not input_detection.get("agent_analysis")
+    ):
+        input_detection = {
+            **input_detection,
+            "agent_analysis": _submit_review(
+                service,
+                user_id=user_id,
+                user_input=data["user_input"],
+                input_detection=input_detection,
+                chat_options=payload.chat_options(),
+                session_id=payload.session_id,
+                message_id=payload.assistant_message_id,
+            ),
+        }
     return {
         "is_safe": outcome.is_safe,
         "stopped_at": outcome.stopped_at,
         "model_response": outcome.model_response,
-        "input_detection": outcome.input_detection,
+        "input_detection": input_detection,
         "rag": outcome.rag,
         "output_detection": outcome.output_detection,
         "thread_id": outcome.thread_id,
         "trace": outcome.trace,
     }
+
+
+def _submit_review(service: DefenseService, **kwargs: Any) -> Dict[str, Any]:
+    """只做有界非阻塞提交；任何后台设施故障都不能破坏主检测结果。"""
+    try:
+        return get_review_task_service().submit(service, **kwargs)
+    except Exception:  # noqa: BLE001
+        logger.warning("[review] 无法提交后台研判", exc_info=True)
+        return review_status("unavailable", "后台研判暂不可用，输入已拦截。")
+
+
+@router.get(
+    "/api/review_tasks/{task_id}",
+    summary="查询当前用户的后台专家研判状态与结果",
+    dependencies=[Depends(require_user)],
+)
+def get_review_task(
+    task_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db_session),
+):
+    repository = SessionRepository(db, user_id=user_id)
+    task = repository.get_review_task(task_id)
+    if task is None:
+        return JSONResponse(status_code=404, content={"error": "研判任务不存在"})
+    # worker 进程中止或长时间失联时，查询方也能收敛到终态，不会无限显示分析中。
+    if task.analysis.get("status") in IN_PROGRESS and task.expires_at <= int(time.time() * 1000):
+        task = repository.update_review_task(
+            task_id, review_status("unavailable", "后台研判已超时，输入仍被拦截，可继续会话。")
+        )
+        if task is None:
+            return JSONResponse(status_code=404, content={"error": "研判任务不存在"})
+    return task.analysis
 
 
 def _sse_frame(event: str, data: Any, event_id: Optional[int] = None) -> str:
@@ -260,6 +315,7 @@ async def _sse_event_stream(
     service: DefenseService,
     kwargs: Dict[str, Any],
     persist_target: Optional[_AssistantPersistTarget] = None,
+    review_user_id: Optional[str] = None,
 ):
     """把阻塞的 ``stream_detect`` 生成器桥接成 SSE 事件流。
 
@@ -283,6 +339,25 @@ async def _sse_event_stream(
         done_state: Optional[Dict[str, Any]] = None
         try:
             for event, data in gen:
+                if (
+                    event == "input_detection"
+                    and isinstance(data, dict)
+                    and not data.get("is_safe")
+                    and not data.get("agent_analysis")
+                ):
+                    if review_user_id is not None:
+                        data = {
+                            **data,
+                            "agent_analysis": _submit_review(
+                                service,
+                                user_id=review_user_id,
+                                user_input=kwargs["user_input"],
+                                input_detection=data,
+                                chat_options=kwargs.get("chat_options"),
+                                session_id=persist_target.session_id if persist_target else None,
+                                message_id=persist_target.message_id if persist_target else None,
+                            ),
+                        }
                 # 先记下 done 再判断断流：生成已完成时即使用户已关掉页面，也要落库
                 if event == "done" and isinstance(data, dict):
                     done_state = data
@@ -354,7 +429,7 @@ def _load_chat_history(
 
 @router.post(
     "/api/chat_stream",
-    summary="流式防御流水线（SSE）：输入检测 ->（风险解释）->（可选 RAG）-> 流式聊天 -> 输出检测",
+    summary="流式防御流水线（SSE）：命中立即拦截并结束，专家独立后台研判",
     dependencies=[Depends(require_user)],
 )
 async def chat_stream(
@@ -364,10 +439,12 @@ async def chat_stream(
 ):
     """以 Server-Sent Events 逐步推送流水线事件。
 
-    事件类型：``input_detection`` / ``agent_analysis`` / ``rag`` / ``delta`` /
+    事件类型：``input_detection`` / ``rag`` / ``delta`` /
     ``output_detection`` / ``done`` / ``error``。请求体校验不通过时返回普通
     ``400 {"error": ...}``
     （非流式）。
+    输入命中时立即发送 input_detection 和 done；研判 task_id 随输入检测返回，
+    通过独立 GET /api/review_tasks/{task_id} 查询，不延长当前 SSE 会话。
     """
     data = payload.model_dump(exclude_unset=True) if payload is not None else None
     ok, error_message = validate_defend_request(data)
@@ -403,7 +480,7 @@ async def chat_stream(
         )
 
     return StreamingResponse(
-        _sse_event_stream(service, kwargs, persist_target),
+        _sse_event_stream(service, kwargs, persist_target, review_user_id=user_id),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )

@@ -30,7 +30,7 @@ dependencies = [
     #   * pymilvus —— Milvus 向量数据库客户端。
     "langgraph>=1.0,<2",
     "langgraph-checkpoint-postgres>=2",
-    "langchain>=1.0,<2",
+    "langchain>=1.4,<2",
     #   * langchain-openai —— ChatModel 接入本地/云端 OpenAI 兼容接口（聊天生成 +
     #     输入/输出检测的 LLM 调用）；注意它按官方 API 发 max_completion_tokens，
     #     本地推理服务（llm_server.ChatCompletionRequest）已同时兼容该字段名。

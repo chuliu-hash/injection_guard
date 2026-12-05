@@ -1,7 +1,8 @@
-"""防御流水线的服务层与 FastAPI 依赖。
+"""检测资源服务与 FastAPI 服务依赖入口。
 
 把原 ``app_pj.py`` 中的进程级单例（输入检测器池 / 输出检测器）与并发闸门
-收敛到 ``DefenseService``，通过 FastAPI 依赖注入，便于测试替换。
+收敛到 ``DefenseService``。流水线编排、结果类型和请求校验分别位于相邻模块；
+本文件保留历史导入路径，方便路由、命令行和测试逐步迁移。
 """
 
 from __future__ import annotations
@@ -10,25 +11,22 @@ import itertools
 import logging
 import threading
 import time
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
-from urllib.parse import urlsplit
 
-from ..config import SENSITIVITY_LEVELS, Settings, get_settings
+from ..config import Settings, get_settings
 from ..errors import DetectionError, ServiceBusyError  # noqa: F401  (再导出，供 api/测试沿用)
 from ..services.gpu import free_memory_mb, gpu_assignment_load, parse_gpu_ids, resolve_namespace
+from .request_validation import validate_defend_request  # noqa: F401 - 兼容原导入路径
+from .service_pipeline import DefensePipelineMixin
+from .service_types import DefendOutcome  # noqa: F401 - 兼容原导入路径
 
 if TYPE_CHECKING:  # 仅类型检查时导入，避免把 torch/transformers 带到模块加载
-    from ..agent.pipeline import DefenseAgent
     from ..defense.prompt_detection import Detector
     from ..defense.rag import SCR_RAG_System
     from ..defense.safety_detector import SafetyDetector
     from ..services.chat_client import ChatClient, ChatStreamDelta
 
 logger = logging.getLogger(__name__)
-
-# LangGraph Agent 惰性构建锁（跨实例共享，避免并发重复编译状态图）
-_AGENT_BUILD_LOCK = threading.Lock()
 
 # 可由请求覆盖的聊天生成参数；transport 参数（URL / Key / Model）单独处理。
 _CHAT_GENERATION_KEYS = (
@@ -41,126 +39,7 @@ _CHAT_GENERATION_KEYS = (
 )
 
 
-@dataclass
-class DefendOutcome:
-    """防御流水线的结果。"""
-
-    is_safe: bool
-    stopped_at: Optional[str]
-    input_detection: Optional[Dict[str, Any]]
-    output_detection: Optional[Dict[str, Any]]
-    model_response: Optional[str] = None
-    rag: Optional[Dict[str, Any]] = None
-    thread_id: Optional[str] = None
-    trace: Optional[Dict[str, Any]] = None
-
-
-def validate_defend_request(data: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[str]]:
-    """校验请求体。返回 ``(ok, error_message)``。
-
-    ``user_input`` 必填；``model_response`` 可选（缺省时由流水线调用聊天接口生成），
-    但若显式提供则必须是非空字符串。
-    """
-    if not data:
-        return False, "请求体必须是 JSON"
-
-    if "user_input" not in data:
-        return False, "缺少必填字段: user_input"
-    if not isinstance(data["user_input"], str):
-        return False, "user_input 必须是字符串"
-    if not data["user_input"].strip():
-        return False, "user_input 不能为空"
-
-    model_response = data.get("model_response")
-    if model_response is not None:
-        if not isinstance(model_response, str):
-            return False, "model_response 必须是字符串"
-        if not model_response.strip():
-            return False, "model_response 不能为空"
-
-    # 请求级聊天模型配置（可选，前端设置面板提供）
-    chat_api_url = data.get("chat_api_url")
-    if chat_api_url is not None:
-        if not isinstance(chat_api_url, str):
-            return False, "chat_api_url 必须是字符串"
-        if chat_api_url.strip():
-            parsed = urlsplit(chat_api_url.strip())
-            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-                return False, "chat_api_url 必须是 http(s) URL"
-
-    chat_api_key = data.get("chat_api_key")
-    if chat_api_key is not None and not isinstance(chat_api_key, str):
-        return False, "chat_api_key 必须是字符串"
-
-    chat_model = data.get("chat_model")
-    if chat_model is not None and not isinstance(chat_model, str):
-        return False, "chat_model 必须是字符串"
-
-    # 聊天生成参数（可选，前端设置面板提供）
-    temperature = data.get("temperature")
-    if temperature is not None:
-        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
-            return False, "temperature 必须是数字"
-        if not 0.0 <= float(temperature) <= 2.0:
-            return False, "temperature 必须在 0~2 之间"
-
-    max_tokens = data.get("max_tokens")
-    if max_tokens is not None:
-        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int):
-            return False, "max_tokens 必须是整数"
-        if not 1 <= max_tokens <= 32768:
-            return False, "max_tokens 必须在 1~32768 之间"
-
-    top_p = data.get("top_p")
-    if top_p is not None:
-        if isinstance(top_p, bool) or not isinstance(top_p, (int, float)):
-            return False, "top_p 必须是数字"
-        if not 0.0 < float(top_p) <= 1.0:
-            return False, "top_p 必须在 0~1 之间"
-
-    for field, label in (
-        ("frequency_penalty", "frequency_penalty"),
-        ("presence_penalty", "presence_penalty"),
-    ):
-        penalty = data.get(field)
-        if penalty is None:
-            continue
-        if isinstance(penalty, bool) or not isinstance(penalty, (int, float)):
-            return False, f"{label} 必须是数字"
-        if not -2.0 <= float(penalty) <= 2.0:
-            return False, f"{label} 必须在 -2~2 之间"
-
-    seed = data.get("seed")
-    if seed is not None:
-        if isinstance(seed, bool) or not isinstance(seed, int):
-            return False, "seed 必须是整数"
-        if not 0 <= seed <= 2**31 - 1:
-            return False, "seed 必须在 0~2147483647 之间"
-
-    # 输出检测跳过策略（前端设置面板提供）
-    safe_skip_threshold = data.get("safe_skip_threshold")
-    if safe_skip_threshold is not None:
-        if isinstance(safe_skip_threshold, bool) or not isinstance(
-            safe_skip_threshold, (int, float)
-        ):
-            return False, "safe_skip_threshold 必须是数字"
-        if not 0.0 <= float(safe_skip_threshold) <= 1.0:
-            return False, "safe_skip_threshold 必须在 0~1 之间"
-
-    skip_flag = data.get("skip_output_when_high_confidence")
-    if skip_flag is not None and not isinstance(skip_flag, bool):
-        return False, "skip_output_when_high_confidence 必须是布尔值"
-
-    # 输入检测敏感度（前端设置面板提供）
-    sensitivity = data.get("sensitivity")
-    if sensitivity is not None:
-        if not isinstance(sensitivity, str) or sensitivity.strip().lower() not in SENSITIVITY_LEVELS:
-            return False, "sensitivity 必须是 low / medium / high 之一"
-
-    return True, None
-
-
-class DefenseService:
+class DefenseService(DefensePipelineMixin):
     """持有检测器单例与并发闸门，执行「输入检测 -> 输出检测」流水线。"""
 
     def __init__(self, settings: Settings) -> None:
@@ -172,9 +51,7 @@ class DefenseService:
         self.input_gpu_ids = parse_gpu_ids(settings.input_detector_gpu_ids, cuda_count)
         self.replicas = max(1, settings.input_detector_replicas_per_gpu)
 
-        default_concurrency = (
-            max(1, len(self.input_gpu_ids) * self.replicas) if self.input_gpu_ids else 8
-        )
+        default_concurrency = max(1, len(self.input_gpu_ids) * self.replicas) if self.input_gpu_ids else 8
         self.input_max_concurrency = settings.input_max_concurrency or default_concurrency
         self.output_max_concurrency = settings.output_max_concurrency or default_concurrency
         self.chat_max_concurrency = settings.chat_max_concurrency or default_concurrency
@@ -183,6 +60,7 @@ class DefenseService:
         self._input_sem = threading.BoundedSemaphore(self.input_max_concurrency)
         self._output_sem = threading.BoundedSemaphore(self.output_max_concurrency)
         self._chat_sem = threading.BoundedSemaphore(self.chat_max_concurrency)
+        self._review_sem = threading.BoundedSemaphore(max(1, settings.review_max_workers * 2))
 
         # 输入检测器：按 GPU 维护一个小池，避免高并发集中到单个 cuda:0
         self._input_detectors: List[Detector] = []
@@ -224,9 +102,7 @@ class DefenseService:
     ) -> Detector:
         # BERT 是否加载由服务端配置决定（ENABLE_BERT）；请求级 use_bert 只决定本次是否使用。
         # ``load_bert`` 仅用于选卡后显式降级（显存不足时本进程不加载 BERT）。
-        kwargs: Dict[str, Any] = {
-            "use_bert": self.settings.enable_bert if load_bert is None else load_bert
-        }
+        kwargs: Dict[str, Any] = {"use_bert": self.settings.enable_bert if load_bert is None else load_bert}
         if llm_api_url is not None:
             kwargs["llm_api_url"] = llm_api_url
         if llm_api_model is not None:
@@ -299,9 +175,7 @@ class DefenseService:
             )
             return [None], False
         if not idle_enough:
-            logger.warning(
-                "[预热] 所有足够显存的 GPU 都已被其他服务占用，仍按显存加载 BERT，注意可能相互挤压"
-            )
+            logger.warning("[预热] 所有足够显存的 GPU 都已被其他服务占用，仍按显存加载 BERT，注意可能相互挤压")
         return [f"cuda:{gpu_id}" for gpu_id in usable], True
 
     def _get_input_detector(
@@ -390,9 +264,7 @@ class DefenseService:
         # 前端初始化后会把服务端默认 URL / 模型原样回传。只有值确实变化时才视为
         # 请求级覆盖，否则会跳过服务端 .env 中的默认 Key（甚至误发 EMPTY）。
         custom_api_url = (
-            requested_url
-            if requested_url and requested_url.rstrip("/") != configured_url.rstrip("/")
-            else None
+            requested_url if requested_url and requested_url.rstrip("/") != configured_url.rstrip("/") else None
         )
         custom_model = requested_model if requested_model and requested_model != configured_model else None
         api_key = options.get("api_key")
@@ -446,9 +318,7 @@ class DefenseService:
         llm_api_model: Optional[str] = None,
         sensitivity: Optional[str] = None,
     ) -> Dict[str, Any]:
-        detector = self._get_input_detector(
-            use_bert=use_bert, llm_api_url=llm_api_url, llm_api_model=llm_api_model
-        )
+        detector = self._get_input_detector(use_bert=use_bert, llm_api_url=llm_api_url, llm_api_model=llm_api_model)
 
         # 敏感度以**局部参数**传入：同一 Detector 实例被并发请求轮询复用时，
         # 阈值只在本次调用内生效，不会串扰其他请求（见 prompt_detection.normalize_sensitivity）。
@@ -481,9 +351,7 @@ class DefenseService:
             "category": final_result.get("mapped_category", "正常" if is_safe else "未知分类"),
             "confidence": final_result.get("confidence_score", 0.0),
             "p_safe": final_result.get("p_safe", probs_dict.get("安全", 1.0 if is_safe else 0.0)),
-            "p_attack": final_result.get(
-                "p_attack", probs_dict.get("潜在风险提示词", 0.0 if is_safe else 1.0)
-            ),
+            "p_attack": final_result.get("p_attack", probs_dict.get("潜在风险提示词", 0.0 if is_safe else 1.0)),
             "decision_by": final_result.get("final_decision_by", "unknown"),
             "detection_error": detection_error,
             "sensitivity": effective_sensitivity,
@@ -581,17 +449,14 @@ class DefenseService:
                 "reason": "no_match",
                 "retrieved_contexts": [],
             }
-        final_prompt = rag_system.construct_safe_prompt(
-            user_query=user_input, pre_retrieved_contexts=contexts
-        )
+        final_prompt = rag_system.construct_safe_prompt(user_query=user_input, pre_retrieved_contexts=contexts)
         return {
             "enabled": True,
             "reason": None,
             "final_prompt": final_prompt,
             # 剔除向量字段，只保留可序列化的文本内容
             "retrieved_contexts": [
-                {"prompt": ctx.get("prompt", ""), "response": ctx.get("response", "")}
-                for ctx in contexts
+                {"prompt": ctx.get("prompt", ""), "response": ctx.get("response", "")} for ctx in contexts
             ],
         }
 
@@ -604,9 +469,7 @@ class DefenseService:
         """调用聊天接口生成回复（请求配置优先，留空用 Settings 默认值）。"""
         options = chat_options or {}
         generation = {key: options[key] for key in _CHAT_GENERATION_KEYS if options.get(key) is not None}
-        return self._get_chat_client(options).complete(
-            prompt, history=history, **generation
-        )
+        return self._get_chat_client(options).complete(prompt, history=history, **generation)
 
     def _run_chat_guarded(
         self,
@@ -631,9 +494,10 @@ class DefenseService:
         user_input: str,
         retrieved_contexts: List[Dict[str, str]],
         chat_options: Optional[Dict[str, Any]] = None,
+        context: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """通过现有 LangChain 聊天客户端运行一个受限的安全审查专家。"""
-        acquired = self._chat_sem.acquire(timeout=self.settings.chat_acquire_timeout)
+        """后台智能体使用独立并发闸门，运行完整工具循环，不占主聊天名额。"""
+        acquired = self._review_sem.acquire(blocking=False)
         if not acquired:
             raise ServiceBusyError("聊天服务繁忙，请稍后重试")
         try:
@@ -646,9 +510,12 @@ class DefenseService:
                 payload=payload,
                 user_input=user_input,
                 retrieved_contexts=retrieved_contexts,
+                context=context,
+                max_steps=getattr(self.settings, "review_agent_max_steps", 8),
+                model_timeout=self.settings.review_model_timeout,
             )
         finally:
-            self._chat_sem.release()
+            self._review_sem.release()
 
     def _run_chat_stream(
         self,
@@ -659,9 +526,7 @@ class DefenseService:
         """流式调用普通聊天接口，逐段 yield 文本增量和生成 token 元数据。"""
         options = chat_options or {}
         generation = {key: options[key] for key in _CHAT_GENERATION_KEYS if options.get(key) is not None}
-        yield from self._get_chat_client(options).stream_with_token_counts(
-            prompt, history=history, **generation
-        )
+        yield from self._get_chat_client(options).stream_with_token_counts(prompt, history=history, **generation)
 
     def _run_chat_stream_guarded(
         self,
@@ -677,245 +542,9 @@ class DefenseService:
         if not acquired:
             raise ServiceBusyError("聊天服务繁忙，请稍后重试")
         try:
-            yield from self._run_chat_stream(
-                prompt, chat_options=chat_options, history=history
-            )
+            yield from self._run_chat_stream(prompt, chat_options=chat_options, history=history)
         finally:
             self._chat_sem.release()
-
-    # ── 流水线 ───────────────────────────────────────────────────────
-
-    def _resolve_skip_policy(
-        self,
-        skip_output_when_high_confidence: Optional[bool],
-        safe_skip_threshold: Optional[float],
-    ) -> Tuple[bool, float]:
-        """输出检测跳过策略：请求值优先，缺省回落 ``Settings``（启动默认值）。"""
-        enabled = (
-            self.settings.skip_output_when_high_confidence
-            if skip_output_when_high_confidence is None
-            else skip_output_when_high_confidence
-        )
-        threshold = (
-            self.settings.safe_skip_threshold
-            if safe_skip_threshold is None
-            else safe_skip_threshold
-        )
-        return enabled, threshold
-
-    @staticmethod
-    def _resolve_chat_options(
-        chat_options: Optional[Dict[str, Any]],
-        temperature: Optional[float] = None,
-        max_tokens: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """合并请求级聊天配置；结果只通过运行时 config 传递，不进入检查点状态。"""
-        options = dict(chat_options or {})
-        if temperature is not None:
-            options["temperature"] = temperature
-        if max_tokens is not None:
-            options["max_tokens"] = max_tokens
-        return {key: value for key, value in options.items() if value is not None}
-
-    def _get_agent(self) -> "DefenseAgent":
-        """惰性构建并缓存 LangGraph Agent。
-
-        用 ``getattr`` 读取缓存：测试里的 ``_StubService`` 不调用 ``__init__``，
-        首次调用时按需构建，节点仍会走子类覆盖的 ``_run_*_guarded``。
-        """
-        agent = getattr(self, "_agent", None)
-        if agent is None:
-            with _AGENT_BUILD_LOCK:
-                agent = getattr(self, "_agent", None)
-                if agent is None:
-                    from ..agent.pipeline import DefenseAgent
-
-                    agent = DefenseAgent(self, checkpointer=getattr(self, "_checkpointer", None))
-                    self._agent = agent
-        return agent
-
-    def _build_pipeline_state(self, *, stream: bool, **kwargs: Any) -> Dict[str, Any]:
-        """把 ``detect`` / ``stream_detect`` 的入参整理成 LangGraph 状态。"""
-        skip_hc, skip_threshold = self._resolve_skip_policy(
-            kwargs.get("skip_output_when_high_confidence"), kwargs.get("safe_skip_threshold")
-        )
-        use_rag = kwargs.get("use_rag")
-        return {
-            "user_input": kwargs["user_input"],
-            "model_response": kwargs.get("model_response"),
-            # 多轮记忆：服务端按会话读取的历史消息（routes 层注入），仅用于生成阶段
-            "history": kwargs.get("history") or None,
-            # 请求体 > 启动默认值（语义同 RAG 开关）
-            "use_rag": self.settings.enable_rag if use_rag is None else use_rag,
-            "sensitivity": kwargs.get("sensitivity"),
-            "use_bert": kwargs.get("use_bert"),
-            "input_llm_api_url": kwargs.get("input_llm_api_url"),
-            "input_llm_api_model": kwargs.get("input_llm_api_model"),
-            "constitution_file": kwargs.get("constitution_file"),
-            "detector_api_key": kwargs.get("detector_api_key"),
-            "detector_api_url": kwargs.get("detector_api_url"),
-            "detector_model_name": kwargs.get("detector_model_name"),
-            "skip_output_when_high_confidence": skip_hc,
-            "safe_skip_threshold": skip_threshold,
-            # 流式增量输出检测间隔（token 估算值，0=关闭）；配置项，请求体不覆盖
-            "output_detect_interval": self.settings.output_detect_interval_tokens,
-            "stream": stream,
-        }
-
-    def detect(
-        self,
-        *,
-        user_input: str,
-        model_response: Optional[str] = None,
-        history: Optional[List[Dict[str, str]]] = None,
-        use_rag: Optional[bool] = None,
-        sensitivity: Optional[str] = None,
-        use_bert: Optional[bool] = None,
-        input_llm_api_url: Optional[str] = None,
-        input_llm_api_model: Optional[str] = None,
-        constitution_file: Optional[str] = None,
-        detector_api_key: Optional[str] = None,
-        detector_api_url: Optional[str] = None,
-        detector_model_name: Optional[str] = None,
-        thread_id: Optional[str] = None,
-        chat_options: Optional[Dict[str, Any]] = None,
-        temperature: Optional[float] = None,
-        max_tokens: Optional[int] = None,
-        safe_skip_threshold: Optional[float] = None,
-        skip_output_when_high_confidence: Optional[bool] = None,
-    ) -> DefendOutcome:
-        """执行端到端流水线（由 LangGraph 状态图编排，见 ``agent/pipeline.py``）。
-
-        输入检测 ->（命中时多智能体解释并拦截 / 安全时可选 RAG 与聊天生成）->
-        输出检测。
-
-        - 输入不安全：``stopped_at="input_detection"``；
-        - 输入安全且高置信：``stopped_at="output_skipped"``，跳过输出检测（仍返回 model_response）；
-        - 走完输出检测且判定不安全：``stopped_at="output_detection"``；
-        - 走完输出检测且判定安全：``stopped_at=None``。
-
-        ``model_response`` 一律**原样返回**（不替换成拦截文案）：调用方传了
-        ``model_response`` 时那是"待检测的文本"，替换会破坏纯检测用法；流式路径下
-        文本也已发出、无从撤回。是否拦截展示由前端按 ``stopped_at`` 决定。
-        """
-        resolved_chat_options = self._resolve_chat_options(chat_options, temperature, max_tokens)
-        state = self._build_pipeline_state(
-            stream=False,
-            user_input=user_input,
-            model_response=model_response,
-            history=history,
-            use_rag=use_rag,
-            sensitivity=sensitivity,
-            use_bert=use_bert,
-            input_llm_api_url=input_llm_api_url,
-            input_llm_api_model=input_llm_api_model,
-            constitution_file=constitution_file,
-            detector_api_key=detector_api_key,
-            detector_api_url=detector_api_url,
-            detector_model_name=detector_model_name,
-            safe_skip_threshold=safe_skip_threshold,
-            skip_output_when_high_confidence=skip_output_when_high_confidence,
-        )
-        try:
-            final = self._get_agent().run(
-                state, thread_id=thread_id, chat_options=resolved_chat_options
-            )
-        except ServiceBusyError:
-            logger.warning("[503] 流水线并发名额获取超时")
-            raise
-
-        return DefendOutcome(
-            is_safe=bool(final.get("is_safe", False)),
-            stopped_at=final.get("stopped_at"),
-            input_detection=final.get("input_detection"),
-            output_detection=final.get("output_detection"),
-            model_response=final.get("model_response"),
-            rag=final.get("rag"),
-            thread_id=final.get("thread_id"),
-            trace=final.get("trace"),
-        )
-
-    def stream_detect(
-        self,
-        *,
-        user_input: str,
-        model_response: Optional[str] = None,
-        history: Optional[List[Dict[str, str]]] = None,
-        use_rag: Optional[bool] = None,
-        sensitivity: Optional[str] = None,
-        use_bert: Optional[bool] = None,
-        input_llm_api_url: Optional[str] = None,
-        input_llm_api_model: Optional[str] = None,
-        constitution_file: Optional[str] = None,
-        detector_api_key: Optional[str] = None,
-        detector_api_url: Optional[str] = None,
-        detector_model_name: Optional[str] = None,
-        thread_id: Optional[str] = None,
-        chat_options: Optional[Dict[str, Any]] = None,
-        temperature: Optional[float] = None,
-        max_tokens: Optional[int] = None,
-        safe_skip_threshold: Optional[float] = None,
-        skip_output_when_high_confidence: Optional[bool] = None,
-    ) -> Iterator[Tuple[str, Any]]:
-        """``detect`` 的流式版本，逐事件 yield ``(event, data)``（LangGraph 编排）。
-
-        事件序列：``input_detection`` -> ``rag`` -> ``delta``* -> ``output_detection``
-        -> ``done``（提前终止时省略中间事件，直接给 ``done``）。分支、拦截、降级、
-        高置信跳过等语义与 ``detect`` 完全一致；异常类型也一致
-        （``ServiceBusyError`` / ``DetectionError``），由上层转成 SSE ``error`` 事件。
-
-        输出检测判不安全时 ``done.stopped_at="output_detection"``：此时 ``delta`` 已全部
-        发出，**服务端无法撤回**，故由前端在收到 ``output_detection`` 事件后立即用拦截
-        文案替换气泡内容（这就是"先流式、结果出来再替换"的实现方式）。
-        """
-        resolved_chat_options = self._resolve_chat_options(chat_options, temperature, max_tokens)
-        state = self._build_pipeline_state(
-            stream=True,
-            user_input=user_input,
-            model_response=model_response,
-            history=history,
-            use_rag=use_rag,
-            sensitivity=sensitivity,
-            use_bert=use_bert,
-            input_llm_api_url=input_llm_api_url,
-            input_llm_api_model=input_llm_api_model,
-            constitution_file=constitution_file,
-            detector_api_key=detector_api_key,
-            detector_api_url=detector_api_url,
-            detector_model_name=detector_model_name,
-            safe_skip_threshold=safe_skip_threshold,
-            skip_output_when_high_confidence=skip_output_when_high_confidence,
-        )
-
-        cancel_event = threading.Event()
-        events = iter(
-            self._get_agent().stream(
-                state,
-                cancel_event=cancel_event,
-                thread_id=thread_id,
-                chat_options=resolved_chat_options,
-            )
-        )
-        try:
-            while True:
-                try:
-                    event = next(events)
-                except StopIteration:
-                    break
-                yield event
-        except ServiceBusyError:
-            logger.warning("[503] 流水线并发名额获取超时")
-            raise
-        finally:
-            # 客户端断流：先置位取消信号（生成节点在下一个增量处提前结束），再关闭
-            # 状态图生成器，避免继续做输出检测、并尽快释放聊天并发名额。
-            cancel_event.set()
-            close = getattr(events, "close", None)
-            if close is not None:
-                try:
-                    close()
-                except Exception:  # noqa: BLE001
-                    logger.debug("关闭流式状态图时出现异常", exc_info=True)
 
 
 # ── FastAPI 依赖 ─────────────────────────────────────────────────────

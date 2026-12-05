@@ -14,7 +14,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
-from .models import ChatMessageRow, ChatSessionRow, DetectionRow
+from .models import ChatMessageRow, ChatSessionRow, DetectionRow, ReviewTaskRow
 
 DEFAULT_TITLE = "新会话"
 _VALID_ROLES = ("user", "assistant")
@@ -91,6 +91,7 @@ class SessionRepository:
         """清空当前用户的全部会话（连带消息与检测记录）。返回删除的会话数。"""
         session_ids = select(ChatSessionRow.id).where(ChatSessionRow.user_id == self.user_id)
         message_ids = select(ChatMessageRow.id).where(ChatMessageRow.session_id.in_(session_ids))
+        self.db.execute(delete(ReviewTaskRow).where(ReviewTaskRow.user_id == self.user_id))
         self.db.execute(delete(DetectionRow).where(DetectionRow.message_id.in_(message_ids)))
         self.db.execute(delete(ChatMessageRow).where(ChatMessageRow.session_id.in_(session_ids)))
         result = self.db.execute(
@@ -183,10 +184,8 @@ class SessionRepository:
         self.db.refresh(row)
         return row
 
-    def put_detection(
-        self, session_id: str, message_id: str, record: Dict[str, Any]
-    ) -> Optional[DetectionRow]:
-        if self._get_message(session_id, message_id) is None:
+    def put_detection(self, session_id: str, message_id: str, record: Dict[str, Any]) -> Optional[DetectionRow]:
+        if self._get_message(session_id, message_id, for_update=True) is None:
             return None
         row = self.db.get(DetectionRow, message_id)
         if row is None:
@@ -194,7 +193,21 @@ class SessionRepository:
             self.db.add(row)
         row.is_safe = bool(record.get("is_safe", True))
         row.stopped_at = record.get("stopped_at")
-        row.input_detection = record.get("input_detection")
+        incoming_input = record.get("input_detection")
+        # 客户端可能仍持有 pending 快照；后台结果为权威，禁止旧 PUT 覆盖已完成研判。
+        existing_analysis = (row.input_detection or {}).get("agent_analysis") or {}
+        incoming_analysis = (incoming_input or {}).get("agent_analysis") or {}
+        task_id = existing_analysis.get("task_id") or incoming_analysis.get("task_id")
+        task = self.get_review_task(task_id) if task_id else None
+        if task is not None and task.session_id == session_id and task.message_id == message_id:
+            incoming_input = {
+                **(incoming_input or row.input_detection or {}),
+                "is_safe": False,
+                "agent_analysis": task.analysis,
+            }
+            row.is_safe = False
+            row.stopped_at = "input_detection"
+        row.input_detection = incoming_input
         row.rag = record.get("rag")
         row.output_detection = record.get("output_detection")
         self._touch(session_id)
@@ -202,8 +215,72 @@ class SessionRepository:
         self.db.refresh(row)
         return row
 
+    # ── 后台研判 ──────────────────────────────────────────────────────
+    def create_review_task(
+        self,
+        *,
+        task_id: str,
+        analysis: Dict[str, Any],
+        input_detection: Dict[str, Any],
+        expires_at: int,
+        session_id: Optional[str] = None,
+        message_id: Optional[str] = None,
+    ) -> Optional[ReviewTaskRow]:
+        if session_id is not None or message_id is not None:
+            if not session_id or not message_id:
+                return None
+            message = self._get_message(session_id, message_id, for_update=True)
+            if message is None or message.role != "assistant":
+                return None
+        row = ReviewTaskRow(
+            id=task_id,
+            user_id=self.user_id,
+            session_id=session_id,
+            message_id=message_id,
+            analysis=analysis,
+            created_at=_now_ms(),
+            expires_at=expires_at,
+        )
+        self.db.add(row)
+        if message_id:
+            detection = self.db.get(DetectionRow, message_id)
+            if detection is None:
+                detection = DetectionRow(message_id=message_id)
+                self.db.add(detection)
+            detection.is_safe = False
+            detection.stopped_at = "input_detection"
+            detection.input_detection = {**input_detection, "agent_analysis": analysis}
+        self.db.commit()
+        return row
+
+    def get_review_task(self, task_id: str, *, for_update: bool = False) -> Optional[ReviewTaskRow]:
+        stmt = select(ReviewTaskRow).where(ReviewTaskRow.id == task_id, ReviewTaskRow.user_id == self.user_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def update_review_task(self, task_id: str, analysis: Dict[str, Any]) -> Optional[ReviewTaskRow]:
+        task = self.get_review_task(task_id)
+        if task is None:
+            return None
+        # 与 put_detection 统一按「消息 -> 任务」加锁，串行合并后台结果与前端快照。
+        if task.session_id and task.message_id:
+            if self._get_message(task.session_id, task.message_id, for_update=True) is None:
+                return None
+        task = self.get_review_task(task_id, for_update=True)
+        if task is None or task.analysis.get("status") not in ("pending", "running"):
+            return task
+        task.analysis = {**analysis, "task_id": task_id}
+        if task.message_id:
+            detection = self.db.get(DetectionRow, task.message_id)
+            current = (detection.input_detection or {}) if detection is not None else {}
+            if detection is not None and (current.get("agent_analysis") or {}).get("task_id") == task_id:
+                detection.input_detection = {**current, "agent_analysis": task.analysis}
+        self.db.commit()
+        return task
+
     # ── 内部 ──────────────────────────────────────────────────────────
-    def _get_message(self, session_id: str, message_id: str) -> Optional[ChatMessageRow]:
+    def _get_message(self, session_id: str, message_id: str, *, for_update: bool = False) -> Optional[ChatMessageRow]:
         stmt = (
             select(ChatMessageRow)
             .join(ChatSessionRow, ChatSessionRow.id == ChatMessageRow.session_id)
@@ -213,6 +290,8 @@ class SessionRepository:
                 ChatSessionRow.user_id == self.user_id,
             )
         )
+        if for_update:
+            stmt = stmt.with_for_update(of=ChatMessageRow)
         return self.db.execute(stmt).scalar_one_or_none()
 
     def _touch(self, session_id: str) -> None:

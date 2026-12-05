@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+from functools import cached_property
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence
 
 from langchain_core.messages import BaseMessage, trim_messages
@@ -121,6 +122,18 @@ class ChatClient:
             api_key=self.api_key,
             timeout=self.timeout,
             callbacks=[MetricsCallbackHandler("chat")],
+        )
+
+    @cached_property
+    def agent_model(self) -> ChatOpenAI:
+        """原生 Agent 模型；SDK 不重试，由框架中间件统一重试和审计。"""
+        return ChatOpenAI(
+            model=self.model_name,
+            base_url=self.base_url,
+            api_key=self.api_key,
+            timeout=self.timeout,
+            max_retries=0,
+            callbacks=[MetricsCallbackHandler("review")],
         )
 
     def _bind_model(

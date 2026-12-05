@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # src/injection_guard/config.py -> 仓库根目录
@@ -167,6 +167,15 @@ class Settings(BaseSettings):
     chat_seed: Optional[int] = None
     chat_max_concurrency: Optional[int] = None
     chat_acquire_timeout: float = 120.0
+    # 后台专家研判独立排队，不占主聊天请求的并发闸门；容量满立即降级。
+    review_max_workers: int = Field(default=2, ge=1, le=32)
+    review_max_pending: int = Field(default=16, ge=0, le=1024)
+    review_task_timeout: float = Field(default=300.0, gt=0)
+    review_model_timeout: float = Field(default=45.0, gt=0)
+    review_model_max_retries: int = Field(default=2, ge=0, le=3)
+    # 三个智能体各自的累计模型决策预算，以及协调者允许的调查轮数（含首轮）。
+    review_agent_max_steps: int = Field(default=8, ge=1, le=30)
+    review_max_rounds: int = Field(default=2, ge=1, le=5)
     # 多轮记忆：回灌给聊天的历史轮数（1 轮 = 一问一答，即最多 2N 条消息；0 = 关闭，
     # 退化为单轮）。历史由服务端按会话读取，见 persistence.repository.load_history。
     chat_history_max_turns: int = 10
@@ -204,13 +213,11 @@ class Settings(BaseSettings):
         driver = parsed.scheme.lower()
         if driver not in _POSTGRES_DRIVERS:
             raise ValueError(
-                "DATABASE_URL 仅支持 PostgreSQL "
-                f"（postgresql:// 或 postgresql+psycopg://），当前为 {driver or '空'}"
+                f"DATABASE_URL 仅支持 PostgreSQL （postgresql:// 或 postgresql+psycopg://），当前为 {driver or '空'}"
             )
         if not parsed.path.lstrip("/").strip():
             raise ValueError(
-                "DATABASE_URL 必须显式包含数据库名，例如 "
-                "postgresql://user:password@127.0.0.1:5432/injection_guard"
+                "DATABASE_URL 必须显式包含数据库名，例如 postgresql://user:password@127.0.0.1:5432/injection_guard"
             )
         return value
 

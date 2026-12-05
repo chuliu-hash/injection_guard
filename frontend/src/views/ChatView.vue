@@ -10,7 +10,7 @@ import DetectionDrawer from '@/components/DetectionDrawer.vue'
 import MessageList from '@/components/MessageList.vue'
 import { useSessionStore } from '@/stores/session'
 import { useSettingsStore } from '@/stores/settings'
-import { OUTPUT_BLOCKED_TEXT, resolveFinalPatch } from '@/utils/chatMessage'
+import { BLOCKED_TEXT, OUTPUT_BLOCKED_TEXT, resolveFinalPatch } from '@/utils/chatMessage'
 import type {
   AgentAnalysis,
   DetectionRecord,
@@ -111,6 +111,14 @@ async function send(rawText: string): Promise<void> {
           const payload = data as InputDetection
           record.inputDetection = payload
           record.isSafe = payload.is_safe
+          if (!payload.is_safe) {
+            record.stoppedAt = 'input_detection'
+            void store.patchMessage(sessionId, assistant.id, {
+              content: BLOCKED_TEXT,
+              status: 'done',
+            })
+          }
+          store.cacheDetection(sessionId, assistant.id, record)
         } else if (event === 'agent_analysis') {
           if (record.inputDetection) {
             record.inputDetection = {
@@ -138,6 +146,7 @@ async function send(rawText: string): Promise<void> {
           record.isSafe = payload.is_safe
           record.stoppedAt = payload.stopped_at
           modelResponse = payload.model_response
+          store.cacheDetection(sessionId, assistant.id, record)
         } else if (event === 'error') {
           streamError = (data as { error: string }).error
         }

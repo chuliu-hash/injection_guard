@@ -78,13 +78,12 @@ def _names(events):
     return [name for name, _ in events]
 
 
-def test_input_unsafe_emits_review_before_done():
+def test_input_unsafe_immediately_emits_done_without_waiting_for_review():
     svc = _StubService(_settings(), input_result=UNSAFE_INPUT)
     events = _collect(svc, user_input="攻击")
-    assert _names(events) == ["input_detection", "agent_analysis", "done"]
+    assert _names(events) == ["input_detection", "done"]
     assert events[-1][1]["is_safe"] is False
     assert events[-1][1]["stopped_at"] == "input_detection"
-    assert events[1][1]["status"] == "unavailable"
     assert svc.chat_prompts == []
 
 

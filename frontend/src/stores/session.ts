@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 
 import * as sessionsApi from '@/api/sessions'
+import { fetchReviewTask } from '@/api/reviews'
 import type { ChatMessage, ChatSession, DetectionRecord, MessageRole } from '@/types'
 import { truncate } from '@/utils/format'
 
@@ -29,6 +30,23 @@ let listInflight: Promise<void> | null = null
 
 /** 登录态代次：``reset()``（登出 / 切换账号）后，先前发出的列表结果必须丢弃。 */
 let listGeneration = 0
+
+/** 后台轮询只改缓存；任务结果由服务端落库。登出时取消，防止跨账号回写。 */
+const reviewPollers = new Map<string, { sessionId: string; controller: AbortController }>()
+const reviewPending = (status?: string): boolean => status === 'pending' || status === 'running'
+
+function reviewDelay(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const finish = (): void => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, 1500)
+    signal.addEventListener('abort', finish, { once: true })
+    if (signal.aborted) finish()
+  })
+}
 
 /**
  * 会话状态：**服务端为权威数据源**（`/api/sessions`，按用户隔离）。
@@ -116,6 +134,7 @@ export const useSessionStore = defineStore('session', {
       if (index === -1) this.sessions.push(detail)
       else this.sessions[index] = detail
       if (!this.loadedIds.includes(id)) this.loadedIds.push(id)
+      for (const messageId of Object.keys(detail.detections)) this.watchReview(id, messageId)
     },
 
     async createSession(): Promise<ChatSession> {
@@ -139,6 +158,9 @@ export const useSessionStore = defineStore('session', {
 
     async deleteSession(id: string): Promise<void> {
       await sessionsApi.deleteSession(id)
+      for (const poller of reviewPollers.values()) {
+        if (poller.sessionId === id) poller.controller.abort()
+      }
       const index = this.sessions.findIndex((s) => s.id === id)
       if (index === -1) return
       this.sessions.splice(index, 1)
@@ -157,6 +179,8 @@ export const useSessionStore = defineStore('session', {
 
     /** 仅清本地缓存（登出时调用，不发服务端请求）。 */
     reset(): void {
+      for (const poller of reviewPollers.values()) poller.controller.abort()
+      reviewPollers.clear()
       this.sessions = []
       this.currentId = null
       this.loaded = false
@@ -201,10 +225,83 @@ export const useSessionStore = defineStore('session', {
       messageId: string,
       record: DetectionRecord,
     ): Promise<void> {
+      const generation = listGeneration
+      this.cacheDetection(sessionId, messageId, record)
+      await this._sync(async () => {
+        const saved = await sessionsApi.putDetection(sessionId, messageId, record)
+        if (generation !== listGeneration) return
+        if (saved) this.cacheDetection(sessionId, messageId, saved)
+      })
+      if (generation === listGeneration) this.watchReview(sessionId, messageId)
+    },
+
+    /** 检测事件即时显示，不等待网络落库或专家分析。 */
+    cacheDetection(sessionId: string, messageId: string, record: DetectionRecord): void {
       const session = this.sessions.find((s) => s.id === sessionId)
       if (!session) return
-      session.detections = { ...session.detections, [messageId]: record }
-      await this._sync(() => sessionsApi.putDetection(sessionId, messageId, record))
+      const previous = session.detections[messageId]?.inputDetection?.agent_analysis
+      const incoming = record.inputDetection?.agent_analysis
+      const next = { ...record }
+      if (
+        previous?.task_id &&
+        !reviewPending(previous.status) &&
+        previous.task_id === incoming?.task_id &&
+        reviewPending(incoming.status) &&
+        next.inputDetection
+      ) {
+        next.inputDetection = { ...next.inputDetection, agent_analysis: previous }
+      }
+      session.detections = { ...session.detections, [messageId]: next }
+    },
+
+    watchReview(sessionId: string, messageId: string): void {
+      const analysis = this.sessions.find((s) => s.id === sessionId)?.detections[messageId]
+        ?.inputDetection?.agent_analysis
+      const taskId = analysis?.task_id
+      if (!taskId || !reviewPending(analysis.status)) return
+      const key = `${listGeneration}:${taskId}`
+      if (reviewPollers.has(key)) return
+      const controller = new AbortController()
+      reviewPollers.set(key, { sessionId, controller })
+      const timeout = setTimeout(() => controller.abort(), 330_000)
+      void this._pollReview(sessionId, messageId, taskId, listGeneration, controller.signal)
+        .catch((error: unknown) => {
+          if (!controller.signal.aborted) console.warn('[review] 后台研判状态获取失败:', error)
+        })
+        .finally(() => {
+          clearTimeout(timeout)
+          if (reviewPollers.get(key)?.controller === controller) reviewPollers.delete(key)
+        })
+    },
+
+    async _pollReview(
+      sessionId: string,
+      messageId: string,
+      taskId: string,
+      generation: number,
+      signal: AbortSignal,
+    ): Promise<void> {
+      let failures = 0
+      while (!signal.aborted && generation === listGeneration) {
+        try {
+          const analysis = await fetchReviewTask(taskId, signal)
+          if (signal.aborted || generation !== listGeneration) return
+          const record = this.sessions.find((s) => s.id === sessionId)?.detections[messageId]
+          if (!record?.inputDetection || record.inputDetection.agent_analysis?.task_id !== taskId)
+            return
+          this.cacheDetection(sessionId, messageId, {
+            ...record,
+            inputDetection: { ...record.inputDetection, agent_analysis: analysis },
+          })
+          failures = 0
+          if (!reviewPending(analysis.status)) return
+        } catch (error) {
+          if (signal.aborted) return
+          failures += 1
+          if (failures >= 3) throw error
+        }
+        await reviewDelay(signal)
+      }
     },
 
     async _sync(operation: () => Promise<unknown>): Promise<void> {

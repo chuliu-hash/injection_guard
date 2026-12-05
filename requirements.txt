@@ -24,7 +24,7 @@ bcrypt>=4.0
 #   它按官方 API 发 max_completion_tokens，llm_server 已兼容该字段名
 # pymilvus：Milvus 向量数据库客户端
 langgraph>=1.0,<2
-langchain>=1.0,<2
+langchain>=1.4,<2
 langchain-openai>=1.0,<2
 pymilvus>=2.4,<3
 

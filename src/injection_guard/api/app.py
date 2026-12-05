@@ -17,6 +17,7 @@ from .. import __version__
 from ..config import get_settings
 from ..logging_config import setup_logging
 from ..persistence.database import get_database
+from ..services.review_tasks import get_review_task_service
 from .auth_routes import router as auth_router
 from .dependencies import get_defense_service
 from .routes import router
@@ -68,7 +69,12 @@ def create_app() -> FastAPI:
         # 避免首个检测请求同步等待加载。放到线程里执行，不阻塞事件循环。
         if settings.warmup_on_startup:
             await asyncio.to_thread(get_defense_service().warmup)
-        yield
+        try:
+            yield
+        finally:
+            if get_review_task_service.cache_info().currsize:
+                get_review_task_service().shutdown(wait=False)
+                get_review_task_service.cache_clear()
 
     app = FastAPI(
         title="InjectionGuard · LLM Guardrails API", version=__version__, lifespan=lifespan

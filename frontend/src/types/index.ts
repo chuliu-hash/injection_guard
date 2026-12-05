@@ -9,19 +9,80 @@ export interface AgentEvidence {
 }
 
 export interface AgentFinding {
-  status: 'complete' | 'unavailable'
+  status: 'pending' | 'running' | 'complete' | 'unavailable'
+  verdict?: 'risk' | 'no_risk' | 'uncertain'
   category: string
   summary: string
   evidence: AgentEvidence[]
   recommendation: string
+  mechanism?: string
+  trust_boundary?: string
+  requested_action?: string
+  rule_ids?: string[]
+  allowed_scope?: string
+  execution?: AgentExecution
+  followup_incomplete?: boolean
+}
+
+export type AgentRole = 'coordinator' | 'attack_analyst' | 'policy_analyst'
+
+export interface AgentExecution {
+  model_calls: number
+  model_attempts?: number
+  tool_calls: number
+  tools_used: string[]
+  stop_reason: string
+  error_code?: string
+  error_message?: string
+}
+
+export interface AgentActivity {
+  id: number
+  agent: AgentRole
+  kind: string
+  name: string
+  status: 'running' | 'complete' | 'error'
+  summary: string
+  round: number
+}
+
+export interface AgentTeamMessage {
+  id: string
+  from_agent: AgentRole
+  to_agent: AgentRole
+  kind: 'assignment' | 'question' | 'reply'
+  content: string
+  round: number
+  reply_to?: string | null
 }
 
 export interface AgentAnalysis {
-  status: 'complete' | 'partial' | 'unavailable'
+  status: 'pending' | 'running' | 'complete' | 'partial' | 'unavailable'
+  task_id?: string
   summary: string
-  retrieval_status: 'ready' | 'empty' | 'degraded'
+  retrieval_status: 'pending' | 'not_used' | 'ready' | 'empty' | 'degraded'
   attack_analyst: AgentFinding
   policy_analyst: AgentFinding
+  mode?: 'multi_agent'
+  phase?: 'queued' | 'planning' | 'investigating' | 'coordinating' | 'followup' | 'completed'
+  round?: number
+  coordinator?: {
+    status: 'pending' | 'running' | 'complete' | 'unavailable'
+    summary: string
+    action?: 'delegate' | 'finish'
+    disagreements?: string[]
+    unresolved?: string[]
+    execution?: AgentExecution
+  }
+  activity?: AgentActivity[]
+  messages?: AgentTeamMessage[]
+  execution?: {
+    model_calls: Record<AgentRole, number>
+    model_attempts?: Record<AgentRole, number>
+    tool_calls?: Record<AgentRole, number>
+    max_steps_per_agent: number
+    max_rounds: number
+  }
 }
 
 export interface InputDetection {
@@ -78,13 +139,7 @@ export interface DonePayload {
 }
 
 export type SseEventName =
-  | 'input_detection'
-  | 'agent_analysis'
-  | 'rag'
-  | 'delta'
-  | 'output_detection'
-  | 'done'
-  | 'error'
+  'input_detection' | 'agent_analysis' | 'rag' | 'delta' | 'output_detection' | 'done' | 'error'
 
 /** 一条消息对应的检测结果（前端聚合后持久化）。 */
 export interface DetectionRecord {

@@ -1,7 +1,10 @@
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises } from '@vue/test-utils'
 
-import type { ChatMessage, ChatSession } from '@/types'
+import type { AgentAnalysis, ChatMessage, ChatSession, DetectionRecord } from '@/types'
+
+vi.mock('@/api/reviews', () => ({ fetchReviewTask: vi.fn() }))
 
 vi.mock('@/api/sessions', () => ({
   listSessions: vi.fn(),
@@ -16,9 +19,11 @@ vi.mock('@/api/sessions', () => ({
 }))
 
 import * as api from '@/api/sessions'
+import { fetchReviewTask } from '@/api/reviews'
 import { useSessionStore } from '@/stores/session'
 
 const mocked = vi.mocked(api)
+const mockedReview = vi.mocked(fetchReviewTask)
 
 function makeSession(id: string, title = '新会话'): ChatSession {
   return { id, title, createdAt: 1, updatedAt: 1, messages: [], detections: {} }
@@ -32,6 +37,128 @@ function makeMessage(
 ): ChatMessage {
   return { id, role, content, status, createdAt: 1 }
 }
+
+function reviewAnalysis(status: AgentAnalysis['status']): AgentAnalysis {
+  const finding = {
+    status: status === 'complete' ? ('complete' as const) : ('pending' as const),
+    category: '指令覆盖',
+    summary: '专家研判',
+    evidence: [],
+    recommendation: '保留拦截',
+  }
+  return {
+    task_id: 'task-1',
+    status,
+    summary: '输入已拦截，后台独立研判',
+    retrieval_status: 'empty',
+    attack_analyst: finding,
+    policy_analyst: finding,
+  }
+}
+
+function pendingDetection(): DetectionRecord {
+  return {
+    isSafe: false,
+    stoppedAt: 'input_detection',
+    inputDetection: {
+      is_safe: false,
+      risk_level: '高风险',
+      category: '提示注入',
+      confidence: 0.99,
+      p_safe: 0.01,
+      p_attack: 0.99,
+      decision_by: 'stub',
+      agent_analysis: reviewAnalysis('pending'),
+    },
+  }
+}
+
+describe('独立后台专家轮询', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    useSessionStore().reset()
+    vi.useRealTimers()
+  })
+
+  it('聊天检测落库不等待后台查询，专家完成后只更新检测缓存', async () => {
+    const session = makeSession('s1')
+    session.messages.push(makeMessage('m1', 'assistant', '已拦截', 'done'))
+    mocked.createSession.mockResolvedValue(session)
+    mocked.putDetection.mockResolvedValue(pendingDetection())
+    let complete!: (value: AgentAnalysis) => void
+    mockedReview.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          complete = resolve
+        }),
+    )
+    const store = useSessionStore()
+    await store.createSession()
+    await store.attachDetection('s1', 'm1', pendingDetection())
+    expect(mockedReview).toHaveBeenCalledOnce()
+    expect(store.sessions[0].messages[0].status).toBe('done')
+    expect(store.sessions[0].detections.m1.isSafe).toBe(false)
+
+    complete(reviewAnalysis('complete'))
+    await flushPromises()
+    expect(store.sessions[0].detections.m1.inputDetection?.agent_analysis?.status).toBe('complete')
+    expect(mocked.putDetection).toHaveBeenCalledOnce()
+    expect(store.sessions[0].messages[0].content).toBe('已拦截')
+  })
+
+  it('刷新会话后恢复后台查询，查询期间新增消息不会被替换', async () => {
+    const detail = makeSession('s1')
+    detail.detections.m1 = pendingDetection()
+    mocked.getSession.mockResolvedValue(detail)
+    mockedReview
+      .mockResolvedValueOnce(reviewAnalysis('running'))
+      .mockResolvedValueOnce(reviewAnalysis('complete'))
+    const store = useSessionStore()
+    await store.loadDetail('s1')
+    await flushPromises()
+    store.sessions[0].messages.push(makeMessage('m2', 'user', '继续聊天'))
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(store.sessions[0].detections.m1.inputDetection?.agent_analysis?.status).toBe('complete')
+    expect(store.sessions[0].messages[0].content).toBe('继续聊天')
+    expect(mocked.getSession).toHaveBeenCalledOnce()
+  })
+
+  it('登出后丢弃旧账号仍在途的专家结果', async () => {
+    mocked.createSession.mockImplementation(async () => makeSession('s1'))
+    mocked.putDetection.mockResolvedValue(pendingDetection())
+    let complete!: (value: AgentAnalysis) => void
+    mockedReview.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          complete = resolve
+        }),
+    )
+    const store = useSessionStore()
+    await store.createSession()
+    await store.attachDetection('s1', 'm1', pendingDetection())
+    store.reset()
+    await store.createSession()
+    complete(reviewAnalysis('complete'))
+    await flushPromises()
+    expect(store.sessions[0].detections).toEqual({})
+  })
+
+  it('旧的 pending 快照不会覆盖已经展示的完成结果', async () => {
+    mocked.createSession.mockResolvedValue(makeSession('s1'))
+    const store = useSessionStore()
+    await store.createSession()
+    const completed = pendingDetection()
+    completed.inputDetection!.agent_analysis = reviewAnalysis('complete')
+    store.cacheDetection('s1', 'm1', completed)
+    store.cacheDetection('s1', 'm1', pendingDetection())
+    expect(store.sessions[0].detections.m1.inputDetection?.agent_analysis?.status).toBe('complete')
+  })
+})
 
 describe('session store (server-backed)', () => {
   beforeEach(() => {

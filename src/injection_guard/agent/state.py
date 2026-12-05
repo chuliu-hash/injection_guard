@@ -61,11 +61,6 @@ class PipelineState(TypedDict, total=False):
 
     # ── 各阶段产物 ───────────────────────────────────────────────────
     input_detection: Dict[str, Any]
-    security_context: List[Dict[str, str]]
-    security_context_status: str
-    attack_analysis: Dict[str, Any]
-    policy_analysis: Dict[str, Any]
-    agent_analysis: Dict[str, Any]
     rag: Optional[Dict[str, Any]]
     final_prompt: str
     output_detection: Optional[Dict[str, Any]]

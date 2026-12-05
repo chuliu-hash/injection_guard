@@ -57,6 +57,24 @@ RUN_FRONTEND=1 scripts/run_p1.sh
 `serve_all.sh` 就是 `injection-guard-deploy` 的包装。分终端手动起多个服务时，用上面的
 单服务脚本即可；`serve_defense.sh` 派生 `*_API_URL` 的逻辑与 `cli/deploy.py` 保持一致。
 
+## 后台专家研判
+
+协调智能体、指令边界智能体与行为风险智能体由防御 API 在进程内调度，**无需单独的启动脚本或专家服务**。
+输入命中后立即返回拦截结果，专家分析在独立后台执行，不延长聊天 SSE，也不阻止下一轮会话。
+
+- 专家使用聊天模型连接配置（`CHAT_API_URL` / `CHAT_MODEL` / `CHAT_API_KEY`，支持请求级覆盖）；
+  行为风险专家自主决定是否检索安全案例。后台检索与主流程的 `use_rag` 开关独立，检索失败时降级。
+  后台经 LangChain 原生工具调用和 ToolStrategy 提交报告；模型服务须支持 tools，
+  本仓库本地文本推理接口会明确拒绝此类请求，不能用提示词模拟能力。
+- `REVIEW_MAX_WORKERS=2`、`REVIEW_MAX_PENDING=16`、`REVIEW_TASK_TIMEOUT=300`、
+  `REVIEW_MODEL_TIMEOUT=45`、`REVIEW_MODEL_MAX_RETRIES=2`、`REVIEW_AGENT_MAX_STEPS=8`、`REVIEW_MAX_ROUNDS=2` 为默认值。
+  每位智能体的模型调用预算跨轮累计，调查轮数包含首轮；可在现有 `configs/services.env` 或环境变量中调整，
+  详见 [配置示例](../configs/services.env.example)。这些是防御 API 参数，不是模型推理 worker 参数。
+- 更新代码后重启防御 API，启动建表流程会自动创建 `security_review_tasks`；若需更新网页，
+  先执行 `npm --prefix frontend run build`。
+- 已完成的结果存于 PostgreSQL；执行队列不跨进程重启恢复。未完成任务过期后，在查询时转为不可用，
+  原拦截判定不变。接口及状态说明见[异步专家研判](../README.md#异步专家研判)。
+
 ## 相关
 
 - `test_api.py` —— 防御 API 的手工联调脚本（需先起服务）。

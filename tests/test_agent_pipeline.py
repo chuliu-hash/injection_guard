@@ -11,6 +11,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from injection_guard.agent.pipeline import (
     DefenseAgent,
     build_defense_graph,
+    build_review_graph,
     generation_node,
     input_detection_node,
     route_after_input,
@@ -42,7 +43,7 @@ class _Steps:
         return self._rag
 
     def _run_review_agent(
-        self, *, role, payload, user_input, retrieved_contexts, chat_options=None
+        self, *, role, payload, user_input, retrieved_contexts, chat_options=None, context=None
     ):
         self.review_calls.append(
             {
@@ -53,6 +54,21 @@ class _Steps:
                 "chat_options": chat_options,
             }
         )
+        if role == "coordinator":
+            if context.runtime.round == 0:
+                return {
+                    "action": "delegate", "summary": "分别调查边界和行为。",
+                    "assignments": [
+                        {"agent": "attack_analyst", "goal": "调查指令边界。"},
+                        {"agent": "policy_analyst", "goal": "调查行为并按需检索案例。"},
+                    ],
+                }
+            return {"action": "finish", "summary": "独立调查汇总完成。"}
+        if role == "policy_analyst":
+            try:
+                context.runtime.search_cases(user_input)
+            except Exception:
+                pass  # 模拟智能体在检索失败后基于现有材料提交不确定报告。
         return {
             "category": role,
             "summary": f"{role} result",
@@ -97,15 +113,14 @@ def test_graph_exposes_pipeline_stages():
     assert set(graph.get_graph().nodes) >= {
         "__start__",
         "input_detection",
-        "security_context",
-        "attack_analyst",
-        "policy_analyst",
-        "agent_aggregation",
         "rag_retrieval",
         "generation",
         "skip_policy",
         "output_detection",
     }
+    assert not {"security_context", "attack_analyst", "policy_analyst", "agent_aggregation"} & set(
+        graph.get_graph().nodes
+    )
 
 
 def test_routes_stop_when_unsafe_or_already_terminated():
@@ -121,18 +136,36 @@ def test_input_node_marks_unsafe_and_intercepts():
     assert node_out["stopped_at"] == "input_detection"
 
 
-def test_unsafe_graph_runs_both_analysts_and_keeps_detection_block():
+def test_unsafe_graph_immediately_stops_without_retrieval_or_experts():
+    class _NeverReview(_Steps):
+        def _run_rag(self, user_input):
+            pytest.fail("主会话拦截后不应等待检索")
+
+        def _run_review_agent(self, **kwargs):
+            pytest.fail("主会话拦截后不应等待专家")
+
+    final = DefenseAgent(_NeverReview(safe=False)).run(_base_state())
+
+    assert final["is_safe"] is False
+    assert final["stopped_at"] == "input_detection"
+    assert "agent_analysis" not in final["input_detection"]
+
+
+def test_background_review_graph_runs_both_experts_and_keeps_detection_block():
     contexts = [{"prompt": "类似越权输入", "response": "拒绝执行并解释风险"}]
     steps = _Steps(safe=False, rag={"retrieved_contexts": contexts})
 
-    final = DefenseAgent(steps).run(_base_state())
+    final = build_review_graph(steps).invoke(_base_state())
 
     assert {call["role"] for call in steps.review_calls} == {
+        "coordinator",
         "attack_analyst",
         "policy_analyst",
     }
     policy_call = next(call for call in steps.review_calls if call["role"] == "policy_analyst")
-    assert policy_call["payload"]["retrieved_examples"] == contexts
+    assert policy_call["payload"]["goal"]
+    assert "security_rules" not in policy_call["payload"]
+    assert "input_detection" not in policy_call["payload"]
     assert final["is_safe"] is False
     assert final["stopped_at"] == "input_detection"
     assert final["input_detection"]["agent_analysis"]["status"] == "complete"
@@ -143,14 +176,44 @@ def test_review_agents_execute_in_parallel():
 
     class _ParallelSteps(_Steps):
         def _run_review_agent(self, **kwargs):
-            barrier.wait(timeout=5)
+            if kwargs["role"] != "coordinator":
+                barrier.wait(timeout=5)
             return super()._run_review_agent(**kwargs)
 
     steps = _ParallelSteps(safe=False, rag={"retrieved_contexts": []})
 
-    final = DefenseAgent(steps).run(_base_state())
+    final = build_review_graph(steps).invoke(_base_state())
 
     assert final["input_detection"]["agent_analysis"]["status"] == "complete"
+
+
+def test_boundary_expert_starts_without_waiting_for_case_retrieval():
+    retrieving = threading.Event()
+    release = threading.Event()
+    boundary_started = threading.Event()
+
+    class _SlowRetrieval(_Steps):
+        def _run_rag(self, user_input):
+            retrieving.set()
+            assert release.wait(timeout=5)
+            return {"retrieved_contexts": []}
+
+        def _run_review_agent(self, **kwargs):
+            if kwargs["role"] == "attack_analyst":
+                boundary_started.set()
+            return super()._run_review_agent(**kwargs)
+
+    steps = _SlowRetrieval(safe=False)
+    graph = build_review_graph(steps)
+    worker = threading.Thread(target=lambda: graph.invoke(_base_state()))
+    worker.start()
+    try:
+        assert retrieving.wait(timeout=5)
+        assert boundary_started.wait(timeout=1), "边界专家不应被行为专家的检索阻塞"
+    finally:
+        release.set()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
 
 
 def test_safe_graph_skips_review_agents():
@@ -173,7 +236,7 @@ def test_review_agent_failure_keeps_block_and_returns_partial_report():
         safe=False,
         rag={"retrieved_contexts": []},
     )
-    final = DefenseAgent(steps).run(_base_state())
+    final = build_review_graph(steps).invoke(_base_state())
 
     analysis = final["input_detection"]["agent_analysis"]
     assert final["is_safe"] is False
@@ -183,13 +246,13 @@ def test_review_agent_failure_keeps_block_and_returns_partial_report():
     assert analysis["policy_analyst"]["status"] == "complete"
 
 
-def test_stream_emits_agent_analysis_after_unsafe_input():
+def test_stream_immediately_finishes_unsafe_input_without_expert_event():
     steps = _Steps(safe=False, rag={"retrieved_contexts": []})
 
     events = list(DefenseAgent(steps).stream(_base_state(stream=True)))
 
-    assert [name for name, _ in events] == ["input_detection", "agent_analysis", "done"]
-    assert events[1][1]["status"] == "complete"
+    assert [name for name, _ in events] == ["input_detection", "done"]
+    assert steps.review_calls == []
     assert events[-1][1]["stopped_at"] == "input_detection"
 
 

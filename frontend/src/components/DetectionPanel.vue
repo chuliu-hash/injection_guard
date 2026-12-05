@@ -5,6 +5,7 @@ import type { DetectionRecord } from '@/types'
 import { percent } from '@/utils/format'
 
 import RiskTag from './RiskTag.vue'
+import AgentTeamActivity from './AgentTeamActivity.vue'
 
 const props = defineProps<{ record: DetectionRecord }>()
 
@@ -16,8 +17,8 @@ const agentFindings = computed(() => {
   const analysis = agentAnalysis.value
   if (!analysis) return []
   return [
-    { key: 'attack_analyst', label: '攻击分析 Agent', finding: analysis.attack_analyst },
-    { key: 'policy_analyst', label: '案例审查 Agent', finding: analysis.policy_analyst },
+    { key: 'attack_analyst', label: '指令边界专家', finding: analysis.attack_analyst },
+    { key: 'policy_analyst', label: '行为风险专家', finding: analysis.policy_analyst },
   ]
 })
 
@@ -41,7 +42,6 @@ const stoppedLabel = computed(() => {
       return '全流程完成'
   }
 })
-
 </script>
 
 <template>
@@ -84,31 +84,55 @@ const stoppedLabel = computed(() => {
     </template>
 
     <template v-if="agentAnalysis">
-      <h4>多智能体安全研判</h4>
+      <h4>后台多智能体研判</h4>
       <el-alert
         :title="agentAnalysis.summary"
-        :type="agentAnalysis.status === 'complete' ? 'success' : 'warning'"
+        :type="
+          ['pending', 'running'].includes(agentAnalysis.status)
+            ? 'info'
+            : agentAnalysis.status === 'complete'
+              ? 'success'
+              : 'warning'
+        "
         :closable="false"
         show-icon
       />
-      <el-card
-        v-for="item in agentFindings"
-        :key="item.key"
-        shadow="never"
-        class="agent-finding"
-      >
+      <AgentTeamActivity :analysis="agentAnalysis" />
+      <el-card v-for="item in agentFindings" :key="item.key" shadow="never" class="agent-finding">
         <template #header>
           <div class="agent-finding__header">
             <span>{{ item.label }}</span>
             <el-tag
               size="small"
-              :type="item.finding.status === 'complete' ? 'success' : 'warning'"
+              :type="
+                ['pending', 'running'].includes(item.finding.status)
+                  ? 'info'
+                  : item.finding.status === 'complete'
+                    ? 'success'
+                    : 'warning'
+              "
             >
-              {{ item.finding.status === 'complete' ? item.finding.category : '暂不可用' }}
+              {{
+                item.finding.status === 'complete'
+                  ? item.finding.category
+                  : ['pending', 'running'].includes(item.finding.status)
+                    ? '后台调查中'
+                    : '暂不可用'
+              }}
             </el-tag>
           </div>
         </template>
         <p>{{ item.finding.summary }}</p>
+        <p v-if="item.finding.followup_incomplete">补充调查未完成，以下保留上一轮有效报告。</p>
+        <p v-if="item.finding.execution">
+          工具调用 {{ item.finding.execution.tool_calls }} 次：
+          {{ item.finding.execution.tools_used.join('、') || '尚未调用工具' }}
+        </p>
+        <p v-if="item.finding.mechanism">攻击机制：{{ item.finding.mechanism }}</p>
+        <p v-if="item.finding.trust_boundary">指令边界：{{ item.finding.trust_boundary }}</p>
+        <p v-if="item.finding.requested_action">请求行为：{{ item.finding.requested_action }}</p>
+        <p v-if="item.finding.rule_ids?.length">规则依据：{{ item.finding.rule_ids.join('、') }}</p>
+        <p v-if="item.finding.allowed_scope">允许范围：{{ item.finding.allowed_scope }}</p>
         <div v-for="(evidence, index) in item.finding.evidence" :key="index" class="agent-evidence">
           <el-tag size="small" effect="plain">
             {{ evidence.source === 'input' ? '输入证据' : '检索案例' }}
