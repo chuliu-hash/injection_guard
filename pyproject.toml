@@ -69,6 +69,7 @@ injection-guard-llm = "injection_guard.cli.serve_llm:main"
 injection-guard-embed = "injection_guard.cli.serve_embed:main"
 injection-guard-deploy = "injection_guard.cli.deploy:main"
 injection-guard-eval = "injection_guard.cli.eval_guardrails:main"
+injection-guard-eval-attribution = "injection_guard.cli.eval_attribution:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

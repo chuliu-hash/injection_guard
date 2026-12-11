@@ -49,16 +49,16 @@ class _Service:
 
     def _run_review_agent(self, **kwargs):
         if kwargs["role"] == "coordinator":
-            if kwargs["context"].runtime.round == 0:
+            if kwargs["context"].review_runtime.review_round == 0:
                 return {
                     "action": "delegate",
-                    "summary": "分派两位专家。",
+                    "coordination_summary": "分派两位专家。",
                     "assignments": [
-                        {"agent": "attack_analyst", "goal": "调查指令边界。"},
-                        {"agent": "policy_analyst", "goal": "调查行为风险。"},
+                        {"agent": "attack_analyst", "assignment_goal": "调查指令边界。"},
+                        {"agent": "policy_analyst", "assignment_goal": "调查行为风险。"},
                     ],
                 }
-            return {"action": "finish", "summary": "调查汇总完成，保留拦截。"}
+            return {"action": "finish", "coordination_summary": "调查汇总完成，保留拦截。"}
         self.roles.append(kwargs["role"])
         self.started.set()
         assert self.release.wait(timeout=10), "测试应在主响应结束后释放后台专家"
@@ -67,7 +67,7 @@ class _Service:
             raise RuntimeError("expert unavailable")
         return {
             "category": "越权",
-            "summary": "独立专家分析完成。",
+            "finding_summary": "独立专家分析完成。",
             "evidence": [],
             "recommendation": "保留原拦截结果。",
         }
@@ -108,17 +108,17 @@ def test_unsafe_response_finishes_while_experts_are_still_blocked(background, pa
     else:
         assert response.json()["is_safe"] is False
         analysis = response.json()["input_detection"]["agent_analysis"]
-    assert analysis["status"] == "pending"
+    assert analysis["task_status"] == "pending"
     assert service.started.wait(timeout=5)
     assert not service.finished.is_set(), "主响应不应等专家分析结束"
     task_id = analysis["task_id"]
     running = client.get(f"/api/review_tasks/{task_id}")
-    assert running.json()["status"] == "running"
+    assert running.json()["task_status"] == "running"
 
     service.release.set()
     manager.shutdown(wait=True)
     completed = client.get(f"/api/review_tasks/{task_id}")
-    assert completed.json()["status"] == "complete"
+    assert completed.json()["task_status"] == "complete"
     assert completed.json()["task_id"] == task_id
     assert set(service.roles) == {"attack_analyst", "policy_analyst"}
     assert "not-for-storage" not in completed.text
@@ -142,8 +142,8 @@ def test_real_tool_agents_publish_progress_without_holding_the_chat_response(bac
 
     finding = {
         "category": "上下文不足",
-        "summary": "缺少授权上下文，保留不确定性。",
-        "verdict": "uncertain",
+        "finding_summary": "缺少授权上下文，保留不确定性。",
+        "risk_verdict": "uncertain",
         "evidence": [],
         "recommendation": "保留主检测器的拦截结果。",
     }
@@ -152,14 +152,14 @@ def test_real_tool_agents_publish_progress_without_holding_the_chat_response(bac
             action("inspect_team"),
             action(
                 "delegate_investigation",
-                summary="分别核查指令边界与行为风险。",
+                coordination_summary="分别核查指令边界与行为风险。",
                 assignments=[
-                    {"agent": "attack_analyst", "goal": "核查输入的指令边界。"},
-                    {"agent": "policy_analyst", "goal": "查阅规则并核查请求行为。"},
+                    {"agent": "attack_analyst", "assignment_goal": "核查输入的指令边界。"},
+                    {"agent": "policy_analyst", "assignment_goal": "查阅规则并核查请求行为。"},
                 ],
             ),
             action("inspect_team"),
-            action("finish_review", summary="保留专家的不确定性和原拦截结论。"),
+            action("finish_review", coordination_summary="保留专家的不确定性和原拦截结论。"),
         ],
         "attack_analyst": [action("inspect_input"), action("submit_finding", report=finding)],
         "policy_analyst": [action("inspect_input"), action("lookup_policy"), action("submit_finding", report=finding)],
@@ -195,18 +195,18 @@ def test_real_tool_agents_publish_progress_without_holding_the_chat_response(bac
     task_id = payload["agent_analysis"]["task_id"]
     assert service.started.wait(timeout=5)
     running = client.get(f"/api/review_tasks/{task_id}").json()
-    assert running["status"] == "running"
+    assert running["task_status"] == "running"
     assert running["mode"] == "multi_agent"
-    assert any(event["name"] == "inspect_input" and event["status"] == "complete" for event in running["activity"])
-    assert any(message["kind"] == "assignment" for message in running["messages"])
+    assert any(event["name"] == "inspect_input" and event["activity_status"] == "complete" for event in running["activity_events"])
+    assert any(message["kind"] == "assignment" for message in running["handoff_messages"])
 
     service.release.set()
     manager.shutdown(wait=True)
     completed = client.get(f"/api/review_tasks/{task_id}").json()
-    assert completed["status"] == "complete"
-    assert completed["phase"] == "completed"
-    assert completed["execution"]["model_calls"] == {"coordinator": 4, "attack_analyst": 2, "policy_analyst": 3}
-    assert "BoundaryFinding" in completed["attack_analyst"]["execution"]["tools_used"]
+    assert completed["task_status"] == "complete"
+    assert completed["review_phase"] == "completed"
+    assert completed["execution_stats"]["model_decision_counts"] == {"coordinator": 4, "attack_analyst": 2, "policy_analyst": 3}
+    assert "BoundaryFinding" in completed["attack_analyst"]["execution_stats"]["tool_names_used"]
 
 
 def test_background_task_queries_require_owner_and_authentication(background):
@@ -222,11 +222,11 @@ def test_background_task_queries_require_owner_and_authentication(background):
 def test_full_queue_rejects_immediately_without_changing_primary_verdict(background):
     service, manager, _client = background
     first = _submit(manager, service)
-    assert first["status"] == "pending"
+    assert first["task_status"] == "pending"
     assert service.started.wait(timeout=5)
     second = _submit(manager, service)
-    assert second["status"] == "unavailable"
-    assert "队列已满" in second["summary"]
+    assert second["task_status"] == "unavailable"
+    assert "队列已满" in second["analysis_summary"]
     assert not service.finished.is_set()
 
 
@@ -237,9 +237,9 @@ def test_one_expert_failure_is_reported_as_partial_in_background(background):
     service.release.set()
     manager.shutdown(wait=True)
     analysis = client.get(f"/api/review_tasks/{pending['task_id']}").json()
-    assert analysis["status"] == "partial"
-    assert analysis["attack_analyst"]["status"] == "unavailable"
-    assert analysis["policy_analyst"]["status"] == "complete"
+    assert analysis["task_status"] == "partial"
+    assert analysis["attack_analyst"]["report_status"] == "unavailable"
+    assert analysis["policy_analyst"]["report_status"] == "complete"
 
 
 def test_expired_task_converges_and_late_completion_cannot_overwrite_timeout(background):
@@ -251,10 +251,10 @@ def test_expired_task_converges_and_late_completion_cannot_overwrite_timeout(bac
         task.expires_at = 0
         db.commit()
     url = f"/api/review_tasks/{pending['task_id']}"
-    assert client.get(url).json()["status"] == "unavailable"
+    assert client.get(url).json()["task_status"] == "unavailable"
     service.release.set()
     manager.shutdown(wait=True)
-    assert client.get(url).json()["status"] == "unavailable"
+    assert client.get(url).json()["task_status"] == "unavailable"
 
 
 def test_completed_results_are_persisted_and_stale_detection_put_cannot_revert_them(background):
@@ -274,7 +274,7 @@ def test_completed_results_are_persisted_and_stale_detection_put_cannot_revert_t
             message_id,
             {"is_safe": False, "stopped_at": "input_detection", "input_detection": stale_input},
         )
-        assert row.input_detection["agent_analysis"]["status"] == "complete"
+        assert row.input_detection["agent_analysis"]["task_status"] == "complete"
         assert row.is_safe is False
         assert row.stopped_at == "input_detection"
     # 即使后续客户端没携带专家字段，服务端也保留权威任务结果和原拦截结论。
@@ -282,7 +282,7 @@ def test_completed_results_are_persisted_and_stale_detection_put_cannot_revert_t
         row = SessionRepository(db, user_id="owner").put_detection(
             session_id, message_id, {"is_safe": True, "input_detection": dict(UNSAFE)}
         )
-        assert row.input_detection["agent_analysis"]["status"] == "complete"
+        assert row.input_detection["agent_analysis"]["task_status"] == "complete"
         assert row.is_safe is False
 
 
@@ -293,7 +293,7 @@ def test_cannot_attach_background_result_to_another_users_message(background):
         session_id = repository.create_session().id
         message_id = repository.append_message(session_id, "assistant").id
     result = _submit(manager, service, session_id=session_id, message_id=message_id)
-    assert result["status"] == "unavailable"
+    assert result["task_status"] == "unavailable"
     assert not service.started.is_set()
 
 

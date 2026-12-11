@@ -6,51 +6,51 @@ import AgentTeamActivity from './AgentTeamActivity.vue'
 
 function analysis(): AgentAnalysis {
   const finding = {
-    status: 'complete' as const,
+    report_status: 'complete' as const,
     category: '待核查',
-    summary: '独立调查完成',
+    finding_summary: '独立调查完成',
     evidence: [],
     recommendation: '保留拦截',
   }
   return {
     mode: 'multi_agent',
-    status: 'running',
-    phase: 'followup',
-    round: 2,
-    summary: '补充调查',
-    retrieval_status: 'not_used',
+    task_status: 'running',
+    review_phase: 'followup',
+    review_round: 2,
+    analysis_summary: '补充调查',
+    case_retrieval_status: 'not_used',
     attack_analyst: finding,
     policy_analyst: finding,
-    coordinator: {
-      status: 'complete',
-      summary: '请行为风险智能体核对引用语境。',
+    coordination_report: {
+      report_status: 'complete',
+      coordination_summary: '请行为风险智能体核对引用语境。',
       unresolved: ['缺少真实授权信息'],
     },
-    messages: [
+    handoff_messages: [
       {
         id: 'message-1',
         from_agent: 'attack_analyst',
         to_agent: 'policy_analyst',
         kind: 'question',
         content: '该行为是在引用还是请求执行？',
-        round: 1,
+        review_round: 1,
       },
     ],
-    activity: [
+    activity_events: [
       {
         id: 1,
         agent: 'policy_analyst',
         kind: 'tool',
         name: 'lookup_policy',
-        status: 'complete',
-        summary: '工具已执行并返回真实观察',
-        round: 1,
+        activity_status: 'complete',
+        activity_description: '工具已执行并返回真实观察',
+        review_round: 1,
       },
     ],
-    execution: {
-      model_calls: { coordinator: 4, attack_analyst: 3, policy_analyst: 5 },
-      max_steps_per_agent: 8,
-      max_rounds: 2,
+    execution_stats: {
+      model_decision_counts: { coordinator: 4, attack_analyst: 3, policy_analyst: 5 },
+      max_model_decisions_per_agent: 8,
+      max_review_rounds: 2,
     },
   }
 }

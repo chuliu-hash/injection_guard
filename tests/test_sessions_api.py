@@ -73,11 +73,11 @@ def test_session_and_message_lifecycle(client: TestClient) -> None:
     assert patched["status"] == "done"
 
     agent_analysis = {
-        "status": "partial",
-        "summary": "一个专家完成了分析。",
-        "retrieval_status": "degraded",
-        "attack_analyst": {"status": "complete", "evidence": []},
-        "policy_analyst": {"status": "unavailable", "evidence": []},
+        "task_status": "partial",
+        "analysis_summary": "一个专家完成了分析。",
+        "case_retrieval_status": "degraded",
+        "attack_analyst": {"report_status": "complete", "evidence": []},
+        "policy_analyst": {"report_status": "unavailable", "evidence": []},
     }
     detection = client.put(
         f"/api/sessions/{session_id}/messages/{assistant_id}/detection",

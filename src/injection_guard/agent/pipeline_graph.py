@@ -80,6 +80,6 @@ def build_defense_graph(
 
 def build_review_graph(steps: PipelineSteps):
     """构建与主会话隔离的后台多智能体研判图。"""
-    from .review_team import build_review_team_graph
+    from .review_graph import build_review_team_graph
 
     return build_review_team_graph(steps)

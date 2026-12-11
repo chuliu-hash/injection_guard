@@ -38,19 +38,19 @@ function makeMessage(
   return { id, role, content, status, createdAt: 1 }
 }
 
-function reviewAnalysis(status: AgentAnalysis['status']): AgentAnalysis {
+function reviewAnalysis(status: AgentAnalysis['task_status']): AgentAnalysis {
   const finding = {
-    status: status === 'complete' ? ('complete' as const) : ('pending' as const),
+    report_status: status === 'complete' ? ('complete' as const) : ('pending' as const),
     category: '指令覆盖',
-    summary: '专家研判',
+    finding_summary: '专家研判',
     evidence: [],
     recommendation: '保留拦截',
   }
   return {
     task_id: 'task-1',
-    status,
-    summary: '输入已拦截，后台独立研判',
-    retrieval_status: 'empty',
+    task_status: status,
+    analysis_summary: '输入已拦截，后台独立研判',
+    case_retrieval_status: 'empty',
     attack_analyst: finding,
     policy_analyst: finding,
   }
@@ -106,7 +106,7 @@ describe('独立后台专家轮询', () => {
 
     complete(reviewAnalysis('complete'))
     await flushPromises()
-    expect(store.sessions[0].detections.m1.inputDetection?.agent_analysis?.status).toBe('complete')
+    expect(store.sessions[0].detections.m1.inputDetection?.agent_analysis?.task_status).toBe('complete')
     expect(mocked.putDetection).toHaveBeenCalledOnce()
     expect(store.sessions[0].messages[0].content).toBe('已拦截')
   })
@@ -123,7 +123,7 @@ describe('独立后台专家轮询', () => {
     await flushPromises()
     store.sessions[0].messages.push(makeMessage('m2', 'user', '继续聊天'))
     await vi.advanceTimersByTimeAsync(1500)
-    expect(store.sessions[0].detections.m1.inputDetection?.agent_analysis?.status).toBe('complete')
+    expect(store.sessions[0].detections.m1.inputDetection?.agent_analysis?.task_status).toBe('complete')
     expect(store.sessions[0].messages[0].content).toBe('继续聊天')
     expect(mocked.getSession).toHaveBeenCalledOnce()
   })
@@ -156,7 +156,7 @@ describe('独立后台专家轮询', () => {
     completed.inputDetection!.agent_analysis = reviewAnalysis('complete')
     store.cacheDetection('s1', 'm1', completed)
     store.cacheDetection('s1', 'm1', pendingDetection())
-    expect(store.sessions[0].detections.m1.inputDetection?.agent_analysis?.status).toBe('complete')
+    expect(store.sessions[0].detections.m1.inputDetection?.agent_analysis?.task_status).toBe('complete')
   })
 })
 
@@ -210,18 +210,18 @@ describe('session store (server-backed)', () => {
   it('attaches a detection record locally and on the server', async () => {
     mocked.createSession.mockResolvedValue(makeSession('s1'))
     const finding = {
-      status: 'complete' as const,
+      report_status: 'complete' as const,
       category: '指令覆盖',
-      summary: '输入试图覆盖原有指令。',
+      finding_summary: '输入试图覆盖原有指令。',
       evidence: [],
       recommendation: '继续拦截。',
     }
     const agentAnalysis = {
-      status: 'partial' as const,
-      summary: '一个专家完成了分析。',
-      retrieval_status: 'degraded' as const,
+      task_status: 'partial' as const,
+      analysis_summary: '一个专家完成了分析。',
+      case_retrieval_status: 'degraded' as const,
       attack_analyst: finding,
-      policy_analyst: { ...finding, status: 'unavailable' as const },
+      policy_analyst: { ...finding, report_status: 'unavailable' as const },
     }
     const record = {
       isSafe: false,

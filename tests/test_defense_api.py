@@ -182,9 +182,9 @@ def test_thread_id_reaches_service_and_response():
 
 def test_defend_returns_optional_agent_analysis_inside_input_detection():
     analysis = {
-        "status": "complete",
-        "summary": "发现越权指令",
-        "retrieval_status": "ready",
+        "task_status": "complete",
+        "analysis_summary": "发现越权指令",
+        "case_retrieval_status": "ready",
     }
     detection = {**SAFE_INPUT, "agent_analysis": analysis}
     client = _client(_FakeService(outcome=DefendOutcome(False, "input_detection", detection, None)))

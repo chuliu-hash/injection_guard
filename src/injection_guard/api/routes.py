@@ -265,7 +265,7 @@ def get_review_task(
     if task is None:
         return JSONResponse(status_code=404, content={"error": "研判任务不存在"})
     # worker 进程中止或长时间失联时，查询方也能收敛到终态，不会无限显示分析中。
-    if task.analysis.get("status") in IN_PROGRESS and task.expires_at <= int(time.time() * 1000):
+    if task.analysis.get("task_status") in IN_PROGRESS and task.expires_at <= int(time.time() * 1000):
         task = repository.update_review_task(
             task_id, review_status("unavailable", "后台研判已超时，输入仍被拦截，可继续会话。")
         )

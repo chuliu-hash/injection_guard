@@ -66,13 +66,13 @@ Pydantic 模型集中在 `agent/review_schemas.py`，禁止未知字段。业务
 | `REVIEW_AGENT_MAX_STEPS` | 8 | 每位智能体跨轮累计模型决策上限，范围 1～30 |
 | `REVIEW_MAX_ROUNDS` | 2 | 调查轮数上限，包含首轮，范围 1～5 |
 
-`model_calls` 记录完成的模型决策，结构校验反馈后的再次决策也计入；`model_attempts` 记录底层模型请求尝试，包括网络重试。SDK 重试关闭，由框架统一管理；最多重试 N 次表示一次决策最多 N+1 次请求尝试。每位智能体累计工具预算为决策上限的四倍，含结构化提交；禁止对有副作用的工具统一自动重试。
+`model_decision_counts` 记录完成的模型决策，结构校验反馈后的再次决策也计入；`model_request_attempts` 记录底层模型请求尝试，包括网络重试。SDK 重试关闭，由框架统一管理；最多重试 N 次表示一次决策最多 N+1 次请求尝试。每位智能体累计工具预算为决策上限的四倍，含结构化提交；禁止对有副作用的工具统一自动重试。
 
 ## 可观察性与故障
 
 公开结果包含阶段、轮次、协调报告、两份专家报告、实际工具活动、分派问答和执行统计。自定义框架中间件只接入任务有效期、审计、安全错误和统计，不重写循环、模型重试或工具路由。前端兼容历史报告，新字段采用可选扩展。
 
-整体状态为 `complete/partial/unavailable`。专家均提交后仍可能因未解决问题而为 `partial`；这与执行失败不同。失败的 `execution.error_code/error_message` 区分模型能力不足、连接或鉴权错误、缺少结构化结果和预算耗尽，原始响应与凭据不公开。
+整体状态为 `complete/partial/unavailable`。专家均提交后仍可能因未解决问题而为 `partial`；这与执行失败不同。失败的 `execution_stats.error_code/error_message` 区分模型能力不足、连接或鉴权错误、缺少结构化结果和预算耗尽，原始响应与凭据不公开。
 
 队列在 API 进程内，重启不自动续跑；过期未完成任务在查询时转为不可用。期限检查不强制杀死正在执行的线程。独立名额不代表独立 GPU，多实例也没有统一的全局限流。这些是当前部署边界，不能宣称框架自动提供了持久队列和完整生产保障。
 
@@ -95,7 +95,10 @@ Pydantic 模型集中在 `agent/review_schemas.py`，禁止未知字段。业务
 | `agent/review_tools.py` | 专家和协调者可调用的业务工具、权限上下文与工具反馈 |
 | `agent/review_runtime.py` | 单个任务的运行空间、预算、活动记录和轮间问答状态 |
 | `agent/review_middleware.py` | 任务期限、安全反馈、权限与审计中间件 |
-| `agent/review_team.py` | LangGraph 团队分派、并行调查、补充调查和结果汇总 |
+| `agent/review_graph.py` | LangGraph 团队图装配、分派与汇合路径 |
+| `agent/review_state.py` | 团队状态、并行报告合并与对外结果结构 |
+| `agent/review_nodes.py` | 协调、专家调查、条件路由与结果汇总 |
+| `agent/review_support.py` | 运行空间工厂、规则加载与错误映射 |
 | `services/review_tasks.py` | 后台有界调度、任务持久化和状态查询服务 |
 | `agent/pipeline.py` | 主防御图执行入口；输入命中后结束主图，不等待后台研判 |
 | `agent/pipeline_nodes.py` | 主图检测、RAG、输出审查节点与条件路由 |

@@ -268,7 +268,7 @@ class SessionRepository:
             if self._get_message(task.session_id, task.message_id, for_update=True) is None:
                 return None
         task = self.get_review_task(task_id, for_update=True)
-        if task is None or task.analysis.get("status") not in ("pending", "running"):
+        if task is None or task.analysis.get("task_status") not in ("pending", "running"):
             return task
         task.analysis = {**analysis, "task_id": task_id}
         if task.message_id:

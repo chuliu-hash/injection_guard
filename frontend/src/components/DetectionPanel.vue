@@ -86,11 +86,11 @@ const stoppedLabel = computed(() => {
     <template v-if="agentAnalysis">
       <h4>后台多智能体研判</h4>
       <el-alert
-        :title="agentAnalysis.summary"
+        :title="agentAnalysis.analysis_summary"
         :type="
-          ['pending', 'running'].includes(agentAnalysis.status)
+          ['pending', 'running'].includes(agentAnalysis.task_status)
             ? 'info'
-            : agentAnalysis.status === 'complete'
+            : agentAnalysis.task_status === 'complete'
               ? 'success'
               : 'warning'
         "
@@ -105,28 +105,28 @@ const stoppedLabel = computed(() => {
             <el-tag
               size="small"
               :type="
-                ['pending', 'running'].includes(item.finding.status)
+                ['pending', 'running'].includes(item.finding.report_status)
                   ? 'info'
-                  : item.finding.status === 'complete'
+                  : item.finding.report_status === 'complete'
                     ? 'success'
                     : 'warning'
               "
             >
               {{
-                item.finding.status === 'complete'
+                item.finding.report_status === 'complete'
                   ? item.finding.category
-                  : ['pending', 'running'].includes(item.finding.status)
+                  : ['pending', 'running'].includes(item.finding.report_status)
                     ? '后台调查中'
                     : '暂不可用'
               }}
             </el-tag>
           </div>
         </template>
-        <p>{{ item.finding.summary }}</p>
+        <p>{{ item.finding.finding_summary }}</p>
         <p v-if="item.finding.followup_incomplete">补充调查未完成，以下保留上一轮有效报告。</p>
-        <p v-if="item.finding.execution">
-          工具调用 {{ item.finding.execution.tool_calls }} 次：
-          {{ item.finding.execution.tools_used.join('、') || '尚未调用工具' }}
+        <p v-if="item.finding.execution_stats">
+          工具调用 {{ item.finding.execution_stats.tool_invocation_counts }} 次：
+          {{ item.finding.execution_stats.tool_names_used.join('、') || '尚未调用工具' }}
         </p>
         <p v-if="item.finding.mechanism">攻击机制：{{ item.finding.mechanism }}</p>
         <p v-if="item.finding.trust_boundary">指令边界：{{ item.finding.trust_boundary }}</p>

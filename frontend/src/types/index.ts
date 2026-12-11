@@ -9,28 +9,29 @@ export interface AgentEvidence {
 }
 
 export interface AgentFinding {
-  status: 'pending' | 'running' | 'complete' | 'unavailable'
-  verdict?: 'risk' | 'no_risk' | 'uncertain'
+  report_status: 'pending' | 'running' | 'complete' | 'unavailable'
+  risk_verdict?: 'risk' | 'no_risk' | 'uncertain'
   category: string
-  summary: string
+  finding_summary: string
   evidence: AgentEvidence[]
   recommendation: string
+  attack_techniques?: string[]
   mechanism?: string
   trust_boundary?: string
   requested_action?: string
   rule_ids?: string[]
   allowed_scope?: string
-  execution?: AgentExecution
+  execution_stats?: AgentExecution
   followup_incomplete?: boolean
 }
 
 export type AgentRole = 'coordinator' | 'attack_analyst' | 'policy_analyst'
 
 export interface AgentExecution {
-  model_calls: number
-  model_attempts?: number
-  tool_calls: number
-  tools_used: string[]
+  model_decision_counts: number
+  model_request_attempts?: number
+  tool_invocation_counts: number
+  tool_names_used: string[]
   stop_reason: string
   error_code?: string
   error_message?: string
@@ -41,9 +42,9 @@ export interface AgentActivity {
   agent: AgentRole
   kind: string
   name: string
-  status: 'running' | 'complete' | 'error'
-  summary: string
-  round: number
+  activity_status: 'running' | 'complete' | 'error'
+  activity_description: string
+  review_round: number
 }
 
 export interface AgentTeamMessage {
@@ -52,36 +53,36 @@ export interface AgentTeamMessage {
   to_agent: AgentRole
   kind: 'assignment' | 'question' | 'reply'
   content: string
-  round: number
+  review_round: number
   reply_to?: string | null
 }
 
 export interface AgentAnalysis {
-  status: 'pending' | 'running' | 'complete' | 'partial' | 'unavailable'
+  task_status: 'pending' | 'running' | 'complete' | 'partial' | 'unavailable'
   task_id?: string
-  summary: string
-  retrieval_status: 'pending' | 'not_used' | 'ready' | 'empty' | 'degraded'
+  analysis_summary: string
+  case_retrieval_status: 'pending' | 'not_used' | 'ready' | 'empty' | 'degraded'
   attack_analyst: AgentFinding
   policy_analyst: AgentFinding
   mode?: 'multi_agent'
-  phase?: 'queued' | 'planning' | 'investigating' | 'coordinating' | 'followup' | 'completed'
-  round?: number
-  coordinator?: {
-    status: 'pending' | 'running' | 'complete' | 'unavailable'
-    summary: string
+  review_phase?: 'queued' | 'planning' | 'investigating' | 'coordinating' | 'followup' | 'completed'
+  review_round?: number
+  coordination_report?: {
+    report_status: 'pending' | 'running' | 'complete' | 'unavailable'
+    coordination_summary: string
     action?: 'delegate' | 'finish'
     disagreements?: string[]
     unresolved?: string[]
-    execution?: AgentExecution
+    execution_stats?: AgentExecution
   }
-  activity?: AgentActivity[]
-  messages?: AgentTeamMessage[]
-  execution?: {
-    model_calls: Record<AgentRole, number>
-    model_attempts?: Record<AgentRole, number>
-    tool_calls?: Record<AgentRole, number>
-    max_steps_per_agent: number
-    max_rounds: number
+  activity_events?: AgentActivity[]
+  handoff_messages?: AgentTeamMessage[]
+  execution_stats?: {
+    model_decision_counts: Record<AgentRole, number>
+    model_request_attempts?: Record<AgentRole, number>
+    tool_invocation_counts?: Record<AgentRole, number>
+    max_model_decisions_per_agent: number
+    max_review_rounds: number
   }
 }
 

@@ -511,8 +511,8 @@ class DefenseService(DefensePipelineMixin):
                 user_input=user_input,
                 retrieved_contexts=retrieved_contexts,
                 context=context,
-                max_steps=getattr(self.settings, "review_agent_max_steps", 8),
-                model_timeout=self.settings.review_model_timeout,
+                max_model_decisions_per_agent=getattr(self.settings, "review_agent_max_steps", 8),
+                model_request_timeout_seconds=self.settings.review_model_timeout,
             )
         finally:
             self._review_sem.release()

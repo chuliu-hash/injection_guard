@@ -244,9 +244,9 @@ export const useSessionStore = defineStore('session', {
       const next = { ...record }
       if (
         previous?.task_id &&
-        !reviewPending(previous.status) &&
+        !reviewPending(previous.task_status) &&
         previous.task_id === incoming?.task_id &&
-        reviewPending(incoming.status) &&
+        reviewPending(incoming.task_status) &&
         next.inputDetection
       ) {
         next.inputDetection = { ...next.inputDetection, agent_analysis: previous }
@@ -258,7 +258,7 @@ export const useSessionStore = defineStore('session', {
       const analysis = this.sessions.find((s) => s.id === sessionId)?.detections[messageId]
         ?.inputDetection?.agent_analysis
       const taskId = analysis?.task_id
-      if (!taskId || !reviewPending(analysis.status)) return
+      if (!taskId || !reviewPending(analysis.task_status)) return
       const key = `${listGeneration}:${taskId}`
       if (reviewPollers.has(key)) return
       const controller = new AbortController()
@@ -294,7 +294,7 @@ export const useSessionStore = defineStore('session', {
             inputDetection: { ...record.inputDetection, agent_analysis: analysis },
           })
           failures = 0
-          if (!reviewPending(analysis.status)) return
+          if (!reviewPending(analysis.task_status)) return
         } catch (error) {
           if (signal.aborted) return
           failures += 1
